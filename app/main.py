@@ -32,7 +32,7 @@ from app.config import (
 )
 from app.db import Database, utc_now
 from app.exporter import export_job
-from app.task_snapshot import finding_rows
+from app.task_snapshot import REVIEW_COUNT_HELP, attach_review_counts, finding_rows
 from app.putuo_body import clean_putuo_body_text
 from app.findings_model import (
     EFFECTIVE_FINDING_SQL,
@@ -524,15 +524,15 @@ async def get_job(job_id: int, _user: CurrentUser = Depends(require_login)):
     # Ensure count fields present even on pre-closeout rows
     from app.finding_counts import compute_counts_from_rows, COUNT_FIELD_HELP
     with db.connect() as conn:
+        conn.execute("BEGIN")
         rows = conn.execute(
             f"SELECT f.* FROM rule_findings f WHERE f.job_id=? AND {EFFECTIVE_FINDING_SQL}",
             (job_id,),
         ).fetchall()
-    live = compute_counts_from_rows([dict(r) for r in rows])
-    payload = dict(job)
-    for key, value in live.items():
-        payload[key] = value
-    payload["count_definitions"] = COUNT_FIELD_HELP
+        payload = dict(job)
+        payload.update(compute_counts_from_rows([dict(r) for r in rows]))
+        attach_review_counts(conn, [payload])
+    payload["count_definitions"] = {**COUNT_FIELD_HELP, **REVIEW_COUNT_HELP}
     # Compatibility: never present finding_count alone as 客户问题数
     payload["finding_count_meaning"] = COUNT_FIELD_HELP["finding_count"]
     payload["formal_finding_count_meaning"] = COUNT_FIELD_HELP["formal_finding_count"]
@@ -545,11 +545,19 @@ async def job_counts(job_id: int, _user: CurrentUser = Depends(require_login)):
         raise HTTPException(404, "任务不存在")
     from app.finding_counts import compute_counts_from_rows, attach_count_help
     with db.connect() as conn:
+        conn.execute("BEGIN")
         rows = conn.execute(
             f"SELECT f.* FROM rule_findings f WHERE f.job_id=? AND {EFFECTIVE_FINDING_SQL}",
             (job_id,),
         ).fetchall()
-    return attach_count_help(compute_counts_from_rows([dict(r) for r in rows]))
+        counts = compute_counts_from_rows([dict(r) for r in rows])
+        job = {"id": job_id}
+        attach_review_counts(conn, [job])
+        job.pop("id")
+        counts.update(job)
+    response = attach_count_help(counts)
+    response["definitions"] = {**response["definitions"], **REVIEW_COUNT_HELP}
+    return response
 
 
 
@@ -726,6 +734,7 @@ async def list_findings(job_id: int, _user: CurrentUser = Depends(require_login)
     if not db.get_job(job_id):
         raise HTTPException(404, "任务不存在")
     with db.connect() as conn:
+        conn.execute("BEGIN")
         return finding_rows(conn, f"f.job_id=? AND {EFFECTIVE_FINDING_SQL}", (job_id,), limit=500)
 
 
@@ -956,7 +965,7 @@ async def finding_evidence(finding_id: int, _user: CurrentUser = Depends(require
             {"field_name": "机器状态", "raw_value": payload.get("machine_status") or ""},
             {"field_name": "置信度", "raw_value": str(payload.get("confidence") or "")},
             {"field_name": "规则版本", "raw_value": payload.get("rule_version") or ""},
-            {"field_name": "人工状态", "raw_value": payload.get("human_status") or ""},
+            {"field_name": "人工状态", "raw_value": payload["human_status_label"]},
         ]
     if payload.get("district") == "普陀区":
         payload["body_text"] = clean_putuo_body_text(

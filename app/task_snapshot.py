@@ -11,7 +11,7 @@ import hashlib
 import json
 import sqlite3
 
-from app.findings_model import enrich_finding_row, is_effective_finding
+from app.findings_model import EFFECTIVE_FINDING_SQL, enrich_finding_row, is_effective_finding
 
 UNKNOWN = "未知（无可核实快照）"
 _FIELDS = (
@@ -45,6 +45,108 @@ def snapshot_fields(raw: str | None, *, body: bool = False) -> dict:
     result["snapshot_status"] = status
     result["snapshot_sha256"] = hashlib.sha256(raw.encode()).hexdigest() if raw else None
     return result
+
+
+# Historical rows were sometimes assigned a human status by projecting a
+# machine flag. Never rewrite those rows or let the flag prove its own origin.
+_REVIEW_NAMES = {
+    "human_confirmed": "人工确认",
+    "human_dismissed": "人工排除",
+    "needs_more_evidence": "待补证",
+}
+REVIEW_COUNT_HELP = {
+    "human_confirmed_count": "兼容统计：原人工确认标记总数，包含缺凭据的历史标记，不代表均已人工核验。",
+    "verified_human_confirmed_count": "有对应人工确认事件（直接或同证据明确继承）。",
+    "legacy_record_human_confirmed_count": "有历史确认裁定记录，但无法证明是对本版本的具名核验。",
+    "unverified_human_confirmed_count": "人工确认标记缺少可对应的裁定凭据，需重新核实。",
+}
+
+
+def _review_records(conn: sqlite3.Connection, condition: str, params: tuple):
+    """Only explicit event references prove inheritance; no same-rule guessing."""
+    return conn.execute(
+        f"""SELECT f.id, f.job_id, f.human_status, f.evidence_fingerprint,
+                    rev.id AS event_id, rev.finding_id AS event_finding_id,
+                    rev.decision AS event_decision, rev.created_at AS event_time,
+                    rev.reviewer_username, d.decision AS old_decision, d.reviewed_at,
+                    CASE WHEN rev.finding_id=f.id THEN 'direct'
+                         WHEN rev.id=f.review_origin_event_id AND src.id=f.review_origin_id
+                           AND src.document_id=f.document_id AND src.rule_code=f.rule_code
+                           AND src.rule_version=f.rule_version AND src.stable_key=f.stable_key
+                           AND f.evidence_fingerprint<>'' AND src.evidence_fingerprint=f.evidence_fingerprint
+                           AND origin.id IS NOT NULL AND origin.deleted_at IS NULL
+                           AND NOT EXISTS (SELECT 1 FROM finding_reviews later
+                                           WHERE later.finding_id=src.id AND later.id>rev.id)
+                         THEN 'inherited' END AS binding,
+                    EXISTS (SELECT 1 FROM review_assignments a
+                            WHERE a.finding_id IN (f.id,rev.finding_id)
+                              AND a.consistency NOT IN ('agree','arbitrated')) AS unresolved
+             FROM rule_findings f
+             LEFT JOIN finding_reviews rev ON rev.id=COALESCE(
+                 (SELECT MAX(x.id) FROM finding_reviews x WHERE x.finding_id=f.id),
+                 f.review_origin_event_id)
+             LEFT JOIN rule_findings src ON src.id=rev.finding_id
+             LEFT JOIN scan_jobs origin ON origin.id=src.job_id
+             LEFT JOIN review_decisions d ON d.finding_id=f.id
+             WHERE f.human_status IN ('human_confirmed','human_dismissed','needs_more_evidence')
+               AND {condition}""", params,
+    )
+
+
+def _provenance(row: sqlite3.Row) -> str:
+    if row["unresolved"]:
+        return "unverified"
+    if row["event_id"] is not None:
+        if not row["binding"] or row["event_decision"] != row["human_status"] or not row["event_time"]:
+            return "unverified"
+        if (row["reviewer_username"] or "").strip() not in ("", "legacy"):
+            return row["binding"]
+    # Old review_decisions did not record an actor and may have been mirrored
+    # on a rescan. Acknowledge a documented decision, not a fresh signed review.
+    legacy = {"human_confirmed": "confirmed", "human_dismissed": "dismissed"}
+    if (not row["evidence_fingerprint"] and row["reviewed_at"]
+            and row["old_decision"] == legacy.get(row["human_status"])):
+        return "legacy_record"
+    return "unverified"
+
+
+def attach_review_counts(conn: sqlite3.Connection, jobs: list[dict]) -> None:
+    """Additional read-only breakdown; existing formal and raw counts remain intact."""
+    index = {j["id"]: j for j in jobs}
+    if not index:
+        return
+    for job in jobs:
+        for key in REVIEW_COUNT_HELP:
+            if key != "human_confirmed_count":
+                job[key] = 0
+    params = tuple(index)
+    markers = ",".join("?" for _ in params)
+    condition = f"f.job_id IN ({markers}) AND f.human_status='human_confirmed' AND {EFFECTIVE_FINDING_SQL}"
+    for review in _review_records(conn, condition, params):
+        source = _provenance(review)
+        bucket = "verified" if source in ("direct", "inherited") else source
+        index[review["job_id"]][f"{bucket}_human_confirmed_count"] += 1
+
+
+def _attach_review_labels(conn: sqlite3.Connection, items: list[dict]) -> None:
+    selected = {r["id"]: r for r in items if r["human_status"] in _REVIEW_NAMES}
+    ids = tuple(selected)
+    for i in range(0, len(ids), 400):
+        batch = ids[i:i + 400]
+        markers = ",".join("?" for _ in batch)
+        for review in _review_records(conn, f"f.id IN ({markers})", batch):
+            item = selected[review["id"]]
+            source = _provenance(review)
+            label = _REVIEW_NAMES[review["human_status"]]
+            item["review_provenance"] = source
+            item["human_status_label"] = {
+                "direct": f"{label}（有人工裁定）",
+                "inherited": f"{label}（同证据继承裁定）",
+                "legacy_record": f"{label}（有历史裁定记录，未绑定本次版本）",
+                "unverified": f"历史标记·无法核实（原标记：{label}）",
+            }[source]
+            if source in ("direct", "inherited"):
+                item["verified_review_event_id"] = review["event_id"]
 
 
 def finding_rows(
@@ -87,5 +189,8 @@ def finding_rows(
             revision_time if revision is not None else document_time if document is not None else None
         )
         item.update(snapshot_fields(revision if revision is not None else document, body=body))
+        item["review_provenance"] = "none"
+        item["human_status_label"] = "未人工复核"
         rows.append(enrich_finding_row(item))
+    _attach_review_labels(conn, rows)
     return rows

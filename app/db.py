@@ -647,8 +647,10 @@ class Database:
         """List jobs with live finding count semantics (formal vs total)."""
         from app.finding_counts import compute_counts_from_rows
         from app.findings_model import EFFECTIVE_FINDING_SQL
+        from app.task_snapshot import attach_review_counts
 
         with self.connect() as conn:
+            conn.execute("BEGIN")
             rows = conn.execute(
                 """SELECT j.*,
                 (SELECT COUNT(*) FROM scan_item_results s WHERE s.job_id=j.id
@@ -678,6 +680,7 @@ class Database:
                 item = dict(row)
                 item.update(compute_counts_from_rows(findings_by_job[int(item["id"])]))
                 result.append(item)
+            attach_review_counts(conn, result)
             return result
 
     def active_job(self) -> dict[str, Any] | None:

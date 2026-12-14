@@ -74,13 +74,12 @@ def _timeliness(authored, published) -> tuple[int | None, str]:
     return _cached_timeliness(authored, published)
 
 
-def _finding_export_flags(f: dict) -> tuple:
-    return (
-        f.get("machine_status") or "",
-        f.get("human_status") or "",
-        f.get("rule_version") or "",
-        "是" if f.get("is_customer_formal") else "否",
-    )
+def _human_status_cell(finding: dict) -> str:
+    # Unreviewed machine findings are not human approvals. Retain the old raw
+    # state in the API while flagging unverifiable legacy labels in the file.
+    if finding["review_provenance"] == "none":
+        return finding.get("human_status") or ""
+    return finding["human_status_label"]
 
 
 def _format_sheet(sheet, *, lightweight: bool = False) -> None:
@@ -447,7 +446,7 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
                   _excel_date(f["published_date"]), _workday_count(f["detail"]),
                   "日期倒置" if f["rule_code"] == "DATE-002" else "超期", f["page_document_number"],
                   "页面" if f["page_document_number"] != UNKNOWN else "未知", f["rule_code"], f["detail"], f["review_status"],
-                  f.get("machine_status") or "", f.get("human_status") or "", f.get("rule_version") or "",
+                  f.get("machine_status") or "", _human_status_cell(f), f.get("rule_version") or "",
                   "是" if f.get("is_customer_formal") else "否", f["url"])
                  for f in findings if f["category"] == "日期问题"]
     _write_sheet(workbook, "超期与日期问题", ["栏目名称", "区县", "文件ID", "标题", "成文日期", "发布日期", "工作日差", "时效状态", "文号", "文号来源", "规则", "问题详情", "复核状态", "机器状态", "人工状态", "规则版本", "是否客户正式问题", "链接"], date_rows)
@@ -461,7 +460,7 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
                          _excel_date(finding["authored_date"]), number_type, number_year, number_index, combined,
                          "页面" if finding["page_document_number"] != UNKNOWN else "未知", finding["issuing_agency"], finding["body_value"], finding["rule_code"],
                          finding["detail"], finding["evidence"], finding["review_status"],
-                         finding.get("machine_status") or "", finding.get("human_status") or "",
+                         finding.get("machine_status") or "", _human_status_cell(finding),
                          finding.get("rule_version") or "",
                          "是" if finding.get("is_customer_formal") else "否", finding["url"]))
     _write_sheet(workbook, "文号与机构问题", ["栏目名称", "区县", "文件ID", "标题", "成文日期", "文号类型", "文号年份", "文号编号", "组合文号", "文号来源", "发文机构", "正文值", "问题类型", "问题详情", "证据", "复核状态", "机器状态", "人工状态", "规则版本", "是否客户正式问题", "链接"], doc_rows)
@@ -505,7 +504,11 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
                           "issuing_agency", "page_document_number"):
                 item_result[field] = snapshot[field]
         issue_codes = "、".join(finding["rule_code"] for finding in doc_findings)
-        issue_details = "；".join(finding["detail"] for finding in doc_findings)
+        issue_details = "；".join(
+            f"{finding['detail']}【{finding['human_status_label']}】"
+            if finding["review_provenance"] in ("unverified", "legacy_record") else finding["detail"]
+            for finding in doc_findings
+        )
         try:
             missing_fields = json.loads(item_result["missing_fields_json"] or "[]")
         except json.JSONDecodeError:
@@ -569,7 +572,7 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
         (f["source_site"] or f["district"] or UNKNOWN, f["district"], f["source_id"], f["title"],
          f["rule_code"], f["category"], f["detail"], f["page_value"], f["body_value"],
          f["evidence"], f.get("evidence_json") or "", f["review_status"],
-         f.get("machine_status") or "", f.get("human_status") or "", f.get("rule_version") or "",
+         f.get("machine_status") or "", _human_status_cell(f), f.get("rule_version") or "",
          "是" if f.get("is_customer_formal") else "否", f["url"])
         for f in findings if f["category"] in ("pdf_integrity", "pdf_compare", "attachment")
     ]
@@ -742,6 +745,13 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
             job_id, "历史快照待核实", *([None] * 18),
             f"共 {len(incomplete)} 条问题的快照缺失、不完整或无效；未用当前页面补写。"
             f"问题 ID（前 100 条）：{incomplete[:100]}",
+        ))
+    unverified_reviews = [f["id"] for f in findings if f["review_provenance"] == "unverified"]
+    if unverified_reviews:
+        run_rows.append((
+            job_id, "人工标记待核实", *([None] * 18),
+            f"共 {len(unverified_reviews)} 条人工标记缺少可对应的裁定记录。沿用原正式问题数，"
+            f"不作为已核实人工裁定。问题 ID（前 100 条）：{unverified_reviews[:100]}",
         ))
     _write_sheet(workbook, "扫描运行记录", ["任务ID", "记录类型", "模式", "状态", "扫描完整度", "结束类型", "记录时间", "开始时间", "结束时间", "已覆盖", "详情检查", "复用/跳过", "预计总数", "预计剩余", "访问次数", "重试次数", "强休息次数", "恢复次数", "当前区县", "当前页", "说明", "最后错误", "参数/详情", "URL", "事件ID"], run_rows)
 

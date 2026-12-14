@@ -762,6 +762,7 @@ function renderProblemCard(finding) {
   return `<article class="issue-row">
     <div class="issue-main"><div class="issue-heading"><span class="finding-district">${escapeHtml(finding.district || '未知区域')}</span><span class="rule-code">${escapeHtml(finding.rule_code || '-')}</span><a href="${safeUrl(finding.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(finding.title || '未命名文件')}</a></div>
       <p class="issue-detail">${escapeHtml(finding.detail || finding.category || '未填写问题说明')}</p>
+      <small>${escapeHtml(finding.human_status_label || '未人工复核')}</small>
       <div class="issue-evidence"><span>证据</span><p>${escapeHtml(evidence)}</p></div>
     </div>
     <div class="issue-side"><span class="pill ${finding.is_customer_formal ? 'pill-danger' : finding.review_status === 'dismissed' ? 'pill-neutral' : 'pill-warn'}">${finding.is_customer_formal ? '正式问题' : finding.review_status === 'dismissed' ? '已排除' : '待复核'}</span><small>任务 #${finding.job_id ?? '-'}</small><small>${escapeHtml(fmtTime(finding.created_at))}</small><button type="button" class="btn btn-sm evidence-open" data-id="${finding.id}">查看证据</button></div>
@@ -1298,7 +1299,7 @@ async function renderFindings(jobId) {
     const card = document.createElement('article');
     card.className = 'finding-card';
     card.innerHTML = `<div class="finding-card-header"><span class="finding-district">${escapeHtml(finding.district)}</span><a href="${safeUrl(finding.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(finding.title)}</a></div>
-      <div class="finding-content"><div><span class="finding-label">问题</span><strong>${escapeHtml(finding.category)}</strong><p>${escapeHtml(finding.detail)}</p></div><div><span class="finding-label">证据</span><p>${escapeHtml(finding.evidence || '-')}</p></div></div>
+      <div class="finding-content"><div><span class="finding-label">问题</span><strong>${escapeHtml(finding.category)}</strong><p>${escapeHtml(finding.detail)}</p><small>${escapeHtml(finding.human_status_label || '未人工复核')}</small></div><div><span class="finding-label">证据</span><p>${escapeHtml(finding.evidence || '-')}</p></div></div>
       <div class="finding-controls"><label>复核结论<select class="review-decision" data-id="${finding.id}"><option value="pending">待复核</option><option value="confirmed">确认异常</option><option value="dismissed">排除</option></select></label><label class="review-note-label">备注<input class="review-note" data-id="${finding.id}" value="${escapeHtml(finding.review_note)}" maxlength="500"></label><div class="finding-actions"><button type="button" class="evidence-open" data-id="${finding.id}">定位</button><button type="button" class="review-save" data-id="${finding.id}">保存</button></div></div>`;
     body.appendChild(card);
     card.querySelector('.review-decision').value = finding.review_status;
@@ -1340,7 +1341,7 @@ async function openEvidence(findingId, task = null) {
       finding.rule_code !== task.rule_code)) throw new Error('关联问题与整改任务不一致。');
   if (task && finding.is_effective !== true) throw new Error('原问题已失效，请重新核对。');
   const warning = finding.snapshot_status === 'available' ? '' : ' · 历史快照缺失或不完整';
-  $('#evidence-subtitle').textContent = `${finding.district} · ${finding.title} · ${finding.rule_code}${warning}`;
+  $('#evidence-subtitle').textContent = `${finding.district} · ${finding.title} · ${finding.rule_code}${warning} · ${finding.human_status_label || "未人工复核"}`;
   const source = $('#evidence-source');
   if (source) {
     source.hidden = !finding.url;
@@ -1353,7 +1354,7 @@ async function openEvidence(findingId, task = null) {
       fieldsBox.innerHTML = fields.map(item => `<div class="evidence-field"><span class="finding-label">${escapeHtml(item.field_name || item.source_type || '字段')}</span><p>${escapeHtml(item.raw_value || item.excerpt || '-')}</p></div>`).join('');
     } else {
       fieldsBox.innerHTML = `<div class="evidence-field"><span class="finding-label">机器状态</span><p>${escapeHtml(finding.machine_status || '-')}</p></div>
-        <div class="evidence-field"><span class="finding-label">人工状态</span><p>${escapeHtml(finding.human_status || '-')}</p></div>
+        <div class="evidence-field"><span class="finding-label">人工状态</span><p>${escapeHtml(finding.human_status_label || '未人工复核')}</p></div>
         <div class="evidence-field"><span class="finding-label">规则版本</span><p>${escapeHtml(finding.rule_version || '-')}</p></div>
         <div class="evidence-field"><span class="finding-label">详情</span><p>${escapeHtml(finding.detail || '-')}</p></div>`;
     }
