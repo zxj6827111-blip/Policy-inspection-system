@@ -58,7 +58,9 @@ def signature_dates(text: str, issuing_agency: str = "") -> list[date]:
                            r"|(?:市长|县长|区长):?[\u4e00-\u9fff·]{2,9})")
     found = []
     for i, line in enumerate(lines):
-        if not (line == institution or signatory.fullmatch(line)):
+        joint = bool(institution and line.endswith(institution)
+                     and signatory.fullmatch(line[:-len(institution)].rstrip("、")))
+        if not (line == institution or signatory.fullmatch(line) or joint):
             continue
         if line.startswith(("根据", "引用", "附件", "转发", "原文", "参见", "抄送", "报送", "原发文机关")):
             continue
