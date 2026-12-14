@@ -579,6 +579,23 @@ def _eval_interp(rule_code: str, payload: dict) -> bool:
     return rule_code_result == rule_code
 
 
+def _rect_after_proof(db: Database, task_id: int) -> list[dict]:
+    """Fresh same-document fixture captured by the real rule/scan path, not a file name."""
+    from app.repository import Repository
+    from app.rectification import get_task
+
+    number = "普府〔2025〕1号"
+    record = PolicyRecord(
+        district="普陀区", url="https://example.test/rect", title="整改测试文档",
+        page_document_number=number, body_text=number + "\n修订后的正文",
+    )
+    job_id = db.create_job(["普陀区"], "full", {})
+    Repository(db).save_record(job_id, record, evaluate_record(record, [], _CALENDAR))
+    db.update_job(job_id, status="completed")
+    template = get_task(db, task_id)["after_evidence_template"]
+    return [{**template, "excerpt": number}]
+
+
 def _eval_rect(rule_code: str, payload: dict) -> bool:
     """调用 app.rectification.create_task / transition_status / detect_overdue_tasks 判定 RECT-001~007。"""
     db = _make_temp_db()
@@ -624,13 +641,15 @@ def _eval_rect(rule_code: str, payload: dict) -> bool:
             # 正样本：无 after_evidence → RECT-003 触发
             # 负样本：有 after_evidence → RECT-003 不触发
             inp = RectificationTaskInput(
-                document_id=7001, responsible_unit="测试单位", deadline="2025-12-31",
+                document_id=7001, rule_code="DOC-001", responsible_unit="测试单位", deadline="2025-12-31",
             )
             result = create_task(db, inp)
             transition_status(db, result.task_id, "assigned")
             transition_status(db, result.task_id, "notified")
             transition_status(db, result.task_id, "feedback_uploaded")
             evidence = payload.get("after_evidence")
+            if payload.get("scenario") == "snapshot_after_feedback":
+                evidence = _rect_after_proof(db, result.task_id)
             tr = transition_status(db, result.task_id, "rechecking",
                                    after_evidence=evidence)
             return "RECT-003" in tr["rule_codes_emitted"]
@@ -639,18 +658,16 @@ def _eval_rect(rule_code: str, payload: dict) -> bool:
             # 整改未通过：transition 到 failed（正样本）
             # 负样本：transition 到 passed（正常通过，不触发 RECT-004）
             inp = RectificationTaskInput(
-                document_id=7001, responsible_unit="测试单位", deadline="2025-12-31",
+                document_id=7001, rule_code="DOC-001", responsible_unit="测试单位", deadline="2025-12-31",
             )
             result = create_task(db, inp)
             transition_status(db, result.task_id, "assigned")
             transition_status(db, result.task_id, "notified")
-            transition_status(db, result.task_id, "feedback_uploaded",
-                              after_evidence=[{"file": "evidence.pdf"}])
+            transition_status(db, result.task_id, "feedback_uploaded")
             if payload.get("scenario") == "no_trigger":
-                tr = transition_status(db, result.task_id, "rechecking",
-                                       after_evidence=[{"file": "evidence.pdf"}])
-                tr = transition_status(db, result.task_id, "passed",
-                                       after_evidence=[{"file": "final.pdf"}])
+                transition_status(db, result.task_id, "rechecking",
+                                  after_evidence=_rect_after_proof(db, result.task_id))
+                tr = transition_status(db, result.task_id, "passed", actor="fixture_reviewer")
                 return "RECT-004" in tr["rule_codes_emitted"]
             tr = transition_status(db, result.task_id, "failed")
             return "RECT-004" in tr["rule_codes_emitted"]
@@ -659,19 +676,16 @@ def _eval_rect(rule_code: str, payload: dict) -> bool:
             # 销号后复发：signoff → reopened（正样本）
             # 负样本：signoff 后不 reopen → RECT-005 不触发
             inp = RectificationTaskInput(
-                document_id=7001, responsible_unit="测试单位", deadline="2025-12-31",
+                document_id=7001, rule_code="DOC-001", responsible_unit="测试单位", deadline="2025-12-31",
             )
             result = create_task(db, inp)
             transition_status(db, result.task_id, "assigned")
             transition_status(db, result.task_id, "notified")
-            transition_status(db, result.task_id, "feedback_uploaded",
-                              after_evidence=[{"file": "evidence.pdf"}])
+            transition_status(db, result.task_id, "feedback_uploaded")
             transition_status(db, result.task_id, "rechecking",
-                              after_evidence=[{"file": "evidence.pdf"}])
-            transition_status(db, result.task_id, "passed",
-                              after_evidence=[{"file": "final.pdf"}])
-            tr = transition_status(db, result.task_id, "signoff",
-                                  after_evidence=[{"file": "final.pdf"}])
+                              after_evidence=_rect_after_proof(db, result.task_id))
+            transition_status(db, result.task_id, "passed", actor="fixture_reviewer")
+            tr = transition_status(db, result.task_id, "signoff", actor="fixture_signoff")
             if payload.get("scenario") == "no_trigger":
                 return "RECT-005" in tr["rule_codes_emitted"]
             tr = transition_status(db, result.task_id, "reopened", reason="复发")
@@ -1285,7 +1299,7 @@ def _gen_negative_sample(rule_code: str, rng: random.Random) -> dict:
         return {"deadline": "2025-12-31"}
     if rule_code == "RECT-003":
         # 负样本：提供 after_evidence → RECT-003 不触发
-        return {"after_evidence": [{"file": "evidence.pdf"}]}
+        return {"scenario": "snapshot_after_feedback"}
     if rule_code == "RECT-004":
         # 负样本：正常通过（passed），不进入 failed → RECT-004 不触发
         return {"scenario": "no_trigger"}

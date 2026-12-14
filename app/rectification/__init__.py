@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.db import Database, utc_now
+from app.rectification.evidence import ERROR, proof_template, validate_target, verified_proof
 
 
 # Status flow (V3.0 §11.4):
@@ -35,7 +36,7 @@ STATUS_FLOW = {
     "notified": {"feedback_uploaded", "failed"},
     "feedback_uploaded": {"rechecking", "failed"},
     "rechecking": {"passed", "failed"},
-    "passed": {"signoff"},
+    "passed": {"signoff", "rechecking"},  # stale/legacy evidence must be rechecked
     "failed": {"reopened", "assigned"},
     "reopened": {"assigned"},
     "signoff": set(),  # terminal — but can be reopened on recurrence.
@@ -83,6 +84,8 @@ def create_task(db: Database, payload: RectificationTaskInput, actor: str = "") 
         rule_codes.append("RECT-007")
 
     with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        validate_target(conn, payload.document_id, payload.finding_id, payload.rule_code)
         cur = conn.execute(
             """INSERT INTO rectification_tasks(
                 finding_id, document_id, rule_code, title, description,
@@ -141,6 +144,7 @@ def transition_status(
     V3.0 §11.5: 状态可追溯, 整改前后证据完整.
     """
     with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         task = conn.execute(
             "SELECT * FROM rectification_tasks WHERE id=?", (task_id,)
         ).fetchone()
@@ -172,12 +176,44 @@ def transition_status(
         if deadline:
             updates["deadline"] = deadline
 
-        # RECT-003: 整改后证据缺失 (if transitioning to rechecking/passed without evidence).
+        # A warning is useful during recheck, but is not an approval. Enforce
+        # before changing task, status history or document projection.
+        proof = []
+        if to_status in {"reopened", "assigned", "feedback_uploaded"}:
+            updates["feedback_uploaded_at"] = now if to_status == "feedback_uploaded" else None
+            updates["after_evidence_json"] = json.dumps(
+                (after_evidence or []) if to_status == "feedback_uploaded" else [], ensure_ascii=False,
+            )
         if to_status in {"rechecking", "passed", "signoff"}:
-            existing_after = json.loads(task["after_evidence_json"] or "[]")
-            new_after = after_evidence if after_evidence is not None else existing_after
-            if not new_after:
+            try:
+                existing = json.loads(task["after_evidence_json"] or "[]")
+            except (ValueError, TypeError):
+                existing = []
+            supplied = after_evidence if after_evidence is not None else existing
+            proof = verified_proof(conn, task, supplied, now)
+            if not proof:
+                if to_status != "rechecking":
+                    raise ValueError(ERROR)
                 rule_codes_emitted.append("RECT-003")
+            if to_status in {"passed", "signoff"}:
+                if not actor.strip():
+                    raise ValueError("复查通过与销号须记录操作人")
+                if (to_status == "passed" and not reason.strip()
+                        and not proof[0].get("object_key") and not proof[0].get("observation")):
+                    raise ValueError("人工复查须记录核验依据")
+                if to_status == "signoff":
+                    accepted = conn.execute(
+                        """SELECT evidence_json FROM rectification_status_history
+                           WHERE task_id=? AND to_status='passed' ORDER BY id DESC LIMIT 1""",
+                        (task_id,),
+                    ).fetchone()
+                    try:
+                        audit = json.loads(accepted["evidence_json"]) if accepted else {}
+                    except (ValueError, TypeError):
+                        audit = {}
+                    if proof != existing or not isinstance(audit, dict) or audit.get("verified_after") != proof:
+                        raise ValueError(ERROR)
+                updates["after_evidence_json"] = json.dumps(proof, ensure_ascii=False)
 
         # RECT-004: 整改未通过但未重新下发 — emit when entering 'failed' status;
         # caller must explicitly transition to 'reopened' to clear.
@@ -215,6 +251,7 @@ def transition_status(
                 json.dumps({
                     "rule_codes_emitted": rule_codes_emitted,
                     "feedback_notes": feedback_notes,
+                    "verified_after": proof,
                 }, ensure_ascii=False),
                 now,
             ),
@@ -235,7 +272,14 @@ def transition_status(
             "passed": "passed", "failed": "failed", "reopened": "reopened",
             "signoff": "passed",
         }
-        doc_status = doc_status_map.get(to_status, "pending")
+        # Passing one issue is not a pass for unrelated tasks on the same document.
+        statuses = {r[0] for r in conn.execute(
+            "SELECT status FROM rectification_tasks WHERE document_id=?", (task["document_id"],),
+        )}
+        doc_status = next(doc_status_map[s] for s in (
+            "failed", "reopened", "rechecking", "feedback_uploaded", "notified", "assigned",
+            "created", "passed", "signoff",
+        ) if s in statuses)
         conn.execute(
             "UPDATE policy_documents SET rectification_status=? WHERE id=?",
             (doc_status, task["document_id"]),
@@ -274,7 +318,11 @@ def get_task(db: Database, task_id: int) -> dict[str, Any] | None:
         row = conn.execute(
             "SELECT * FROM rectification_tasks WHERE id=?", (task_id,)
         ).fetchone()
-        return dict(row) if row else None
+        if row is None:
+            return None
+        task = dict(row)
+        task["after_evidence_template"] = proof_template(conn, task, utc_now())
+        return task
 
 
 def get_status_history(db: Database, task_id: int) -> list[dict[str, Any]]:

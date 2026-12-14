@@ -139,6 +139,22 @@ def _seed_document(db: Database, *, title="测试文件", url=None, page_documen
         return int(cur.lastrowid)
 
 
+def _scan_scope(db: Database, doc_id: int, attachment: str = "") -> dict:
+    """A standalone parser no longer attributes its findings to a business scan."""
+    import json
+    from app.db import utc_now
+    with db.connect() as conn:
+        job_id = conn.execute(
+            "SELECT first_seen_job_id FROM policy_documents WHERE id=?", (doc_id,)
+        ).fetchone()[0]
+        links = [{"kind": "附件", "url": attachment}] if attachment else []
+        snapshot = conn.execute(
+            "INSERT INTO document_snapshots(job_id,document_id,captured_at,raw_json) VALUES(?,?,?,?)",
+            (job_id, doc_id, utc_now(), json.dumps({"related_links": links})),
+        )
+        return {"job_id": job_id, "snapshot_id": snapshot.lastrowid}
+
+
 # ---------- Integrity tests ----------
 
 class TestPdfIntegrity:
@@ -511,7 +527,7 @@ class TestPdfServiceIntegration:
         payload = _make_corrupted_pdf()
         process_document_pdf(
             db, document_id=doc_id, pdf_payload=payload,
-            body_text="", run_ocr=False, run_compare=False,
+            body_text="", run_ocr=False, run_compare=False, **_scan_scope(db, doc_id),
         )
         with db.connect() as conn:
             rows = conn.execute(
@@ -552,6 +568,7 @@ class TestPdfServiceIntegration:
             db, document_id=doc_id, url="https://example.test/missing.pdf",
             filename="missing.pdf", expected_kind="pdf",
             payload=None, fetch_error="404 not found",
+            **_scan_scope(db, doc_id, "https://example.test/missing.pdf"),
         )
         assert result.status == "missing"
         with db.connect() as conn:
