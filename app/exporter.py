@@ -12,21 +12,25 @@ from functools import lru_cache
 from pathlib import Path
 
 from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from chinese_calendar import is_workday
 
-from app.config import EXPORT_DIR, ensure_directories, resolve_target
+from app.config import EXPORT_DIR, SCAN_TARGETS, ensure_directories, resolve_target
 from app.db import Database
 from app.rules import DOC_NUMBER_RE, WorkdayCalendar, normalize_document_number
 from app.findings_model import EFFECTIVE_FINDING_SQL, is_customer_formal_problem
-from app.task_snapshot import UNKNOWN, finding_rows, regional_link_reviews, snapshot_fields
+from app.regional_targets import regional_targets
+from app.task_snapshot import (
+    UNKNOWN, finding_rows, regional_link_reviews, regional_policy_checks, snapshot_fields,
+)
 
 
 HEAD_FILL = PatternFill("solid", fgColor="1F4E78")
 ALERT_FILL = PatternFill("solid", fgColor="FCE4D6")
 LARGE_SHEET_ROW_THRESHOLD = 5_000
-EXPORT_CACHE_VERSION = 5
+EXPORT_CACHE_VERSION = 6
 
 _WORKDAY_CALENDAR = WorkdayCalendar(provider=is_workday)
 _FALLBACK_WORKDAY_CALENDAR = WorkdayCalendar()
@@ -111,8 +115,16 @@ def _format_sheet(sheet, *, lightweight: bool = False) -> None:
 def _write_sheet(workbook: Workbook, name: str, headers: list[str], rows: list[tuple]) -> None:
     sheet = workbook.create_sheet(name)
     sheet.append(headers)
-    for row in rows:
-        sheet.append(row)
+    for row_index, row in enumerate(rows, 2):
+        # 网页及复核文字必须按文本导出，不能让公式、错误常量或非法 XML 字符破坏工作簿。
+        safe_row = [
+            ILLEGAL_CHARACTERS_RE.sub("�", value).replace("\ufffe", "�").replace("\uffff", "�")
+            if isinstance(value, str) else value for value in row
+        ]
+        sheet.append(safe_row)
+        for column, value in enumerate(safe_row, 1):
+            if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@", "#")):
+                sheet.cell(row_index, column).data_type = "s"
     lightweight = len(rows) > LARGE_SHEET_ROW_THRESHOLD
     if lightweight:
         # 大表逐格套样式会使 2 万余行明细导出卡住数分钟；保留链接、表头、筛选和冻结即可。
@@ -129,7 +141,8 @@ def _write_sheet(workbook: Workbook, name: str, headers: list[str], rows: list[t
                                "整改任务跟踪"}
         for row in sheet.iter_rows(min_row=2):
             for cell in row:
-                if isinstance(cell.value, str) and cell.value.startswith(("http://", "https://")):
+                if (isinstance(cell.value, str) and cell.value.startswith(("http://", "https://"))
+                        and (name not in {"关联待核", "关联核查"} or cell.column == len(headers))):
                     cell.hyperlink = cell.value
                     cell.style = "Hyperlink"
                 if alert_sheet:
@@ -137,8 +150,9 @@ def _write_sheet(workbook: Workbook, name: str, headers: list[str], rows: list[t
     _format_sheet(sheet, lightweight=lightweight)
 
 
-def _export_cache_paths(job_id: int) -> tuple[Path, Path]:
-    stem = EXPORT_DIR / f"政策巡检结果_任务{job_id}_当前结果"
+def _export_cache_paths(job_id: int, *, formal_only: bool = False) -> tuple[Path, Path]:
+    suffix = "客户正式问题" if formal_only else "当前结果"
+    stem = EXPORT_DIR / f"政策巡检结果_任务{job_id}_{suffix}"
     return stem.with_suffix(".xlsx"), stem.with_suffix(".json")
 
 
@@ -199,7 +213,26 @@ def export_job(db: Database, job_id: int) -> Path:
         return _export_job_locked(db, job_id)
 
 
-def _export_job_locked(db: Database, job_id: int) -> Path:
+def download_bytes(db: Database, job_id: int, *, formal_only: bool = False) -> tuple[str, bytes]:
+    """Pin the response to one revision even when the next review replaces the cached file."""
+    with _export_lock(job_id):
+        path = _export_job_locked(db, job_id, formal_only=formal_only)
+        return path.name, path.read_bytes()
+
+
+def _save_export(workbook: Workbook, output: Path, metadata_path: Path, signature: str) -> Path:
+    temporary_output = output.with_name(f".{output.stem}.{uuid.uuid4().hex}.xlsx")
+    try:
+        workbook.save(temporary_output)
+        xlsx_digest = _file_digest(temporary_output)
+        temporary_output.replace(output)
+        _write_cache_metadata(metadata_path, signature, xlsx_digest)
+        return output
+    finally:
+        temporary_output.unlink(missing_ok=True)
+
+
+def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) -> Path:
     ensure_directories()
     with db.connect() as conn:
         # One SQLite read transaction: the workbook, review decisions and cache
@@ -210,7 +243,7 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
         ).fetchone()
         if not job:
             raise ValueError("扫描任务不存在")
-        output, metadata_path = _export_cache_paths(job_id)
+        output, metadata_path = _export_cache_paths(job_id, formal_only=formal_only)
         findings = finding_rows(conn, f"f.job_id=? AND {EFFECTIVE_FINDING_SQL}", (job_id,))
         findings.sort(key=lambda r: (r["district"], r["document_id"], r["id"]))
         documents = {}
@@ -238,6 +271,8 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
                AND result IN ('broken','error') ORDER BY document_id,id"""
         )
         link_reviews = regional_link_reviews(conn, job_id)
+        policy_checks = regional_policy_checks(conn, job_id) if not formal_only else []
+        targets = regional_targets(conn, job_id) if not formal_only else []
         pending_by_doc = Counter(link["document_id"] for link in link_reviews)
         for link in links:
             attach(link, documents.get(link["document_id"], unverified))
@@ -246,6 +281,12 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
             """SELECT s.*,COALESCE(s.document_id,s.reused_document_id) AS effective_document_id
                FROM scan_item_results s WHERE s.job_id=?
                ORDER BY s.source_label,s.page_number,s.item_index,s.id"""
+        )
+        regional_dates = rows(
+            """SELECT o.document_id, o.outcome, o.snapshot_hash FROM rule_observations o
+               JOIN document_snapshots d USING (document_id, job_id)
+               WHERE o.job_id=? AND o.rule_code='DATE-001' AND o.snapshot_hash<>''
+               ORDER BY o.document_id"""
         )
         events = rows("SELECT * FROM job_events WHERE job_id=? ORDER BY id")
         action_rows = rows(
@@ -329,8 +370,9 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
             entry["doc_title"], entry["title"] = entry["title"], title
 
         signature = _export_input_signature(
-            job, findings=findings, documents=documents.values(), items=item_results,
-            actions=action_rows, links=links, link_reviews=link_reviews, transitions=closed_transitions, events=events,
+            job, scope=[{'formal_only': formal_only}], policy_checks=policy_checks, targets=targets,
+            findings=findings, documents=documents.values(), items=item_results,
+            actions=action_rows, regional_dates=regional_dates, links=links, link_reviews=link_reviews, transitions=closed_transitions, events=events,
             archive=archive_rows_raw, duplicates=duplicate_rows_raw, reconciliation=recon_rows_raw,
             reading=reading_rows_raw, media=media_rows_raw, interpretation=interp_rows_raw,
             rectifications=rect_rows_raw,
@@ -420,7 +462,17 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
         source = sources[0]
         totals_by_district.setdefault(source, int(job["estimated_total"]))
         examined_by_district.setdefault(source, int(job["examined_count"]))
-    local_coverage = {}
+    # 尚未开始或中途暂停时也应明确标明“列表未完成”，不能按无问题结案。
+    local_coverage = {
+        r.label: {"checked": 0, "review": 0} for r in SCAN_TARGETS.values()
+        if r.key.startswith(("huaian_", "suqian_")) and r.label in sources
+    }
+    pending_findings = Counter(
+        f["source_site"] for f in findings
+        if not f.get("is_customer_formal") and f.get("ui_bucket") in {
+            "suspected", "collection_error", "insufficient_data"
+        }
+    )
     pending_by_source = Counter(documents[r["document_id"]]["source_site"] for r in link_reviews)
     for entry in item_results:
         if not str(entry.get("target_key") or "").startswith(("huaian_", "suqian_")):
@@ -453,7 +505,10 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
             label = f"列表{coverage_label}；详情待核 {counts['review']} 条"
             if pending_by_source[source]:
                 label += f"；关联链接待核 {pending_by_source[source]} 项"
-            if (counts["review"] or pending_by_source[source] or source_remaining or coverage_label != "完整") and (
+            if pending_findings[source]:
+                label += f"；问题线索待复核 {pending_findings[source]} 项"
+            if (counts["review"] or pending_by_source[source] or pending_findings[source]
+                    or source_remaining or coverage_label != "完整") and (
                 source_categories == [("无已发现问题", 0)]
             ):
                 source_categories = [("暂无正式问题，仍有待核", 0)]
@@ -463,11 +518,61 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
                 source_processed, source_skipped, source_total, source_remaining,
                 job["pause_reason"] or job["last_error"],
             ))
+    if formal_only or local_coverage or policy_checks:
+        # 不从分类工作表往回推：同一裁定来源、同一任务快照、一条有效问题一行。
+        _write_sheet(
+            workbook, "客户正式问题",
+            ["任务ID", "问题ID", "扫描来源", "文件标题", "发文字号", "规则", "问题类别", "问题详情",
+             "页面值", "对照值", "证据", "人工复核", "采集时间", "原页链接"],
+            [(job_id, f["id"], f["source_site"] or f["district"], f["title"], f["page_document_number"],
+              f["rule_code"], f["category"], f["detail"], f["page_value"], f["body_value"], f["evidence"],
+              f["human_status_label"], f["snapshot_captured_at"], f["url"]) for f in formal_findings],
+        )
+    if formal_only:
+        # 只发问题与范围，不附采集日志、用户备注、未核线索或隐藏的明细表。
+        _write_sheet(
+            workbook, "核查范围",
+            ["扫描来源", "类别", "客户正式问题数", "任务状态", "覆盖情况", "列表条目", "详情检查",
+             "复用/跳过", "预计条目", "预计剩余", "任务ID", "范围说明"],
+            [(*row[:10], job_id, "仅列本任务当前正式问题。未核实不等于通过；结果不是法律效力认定。")
+             for row in summary_rows],
+        )
+        return _save_export(workbook, output, metadata_path, signature)
     _write_sheet(
         workbook, "问题汇总",
         ["扫描来源", "问题类型", "客户正式问题数", "扫描状态", "扫描完整度", "已覆盖", "详情检查", "复用/跳过",
          "预计总数", "预计剩余", "暂停/未完成原因"], summary_rows,
     )
+
+    if local_coverage or policy_checks:
+        workbook.move_sheet("问题汇总", offset=-1)
+        workbook.active = workbook["问题汇总"]
+        _write_sheet(
+            workbook, "复核明细",
+            ["任务ID", "问题ID", "来源", "文件标题", "发文字号", "规则", "问题详情", "页面值", "对照值",
+             "证据", "机器状态", "人工复核", "是否客户正式问题", "复核备注", "快照状态", "快照SHA256", "原页链接"],
+            [(job_id, f["id"], f["source_site"] or f["district"], f["title"], f["page_document_number"],
+              f["rule_code"], f["detail"], f["page_value"], f["body_value"], f["evidence"],
+              f["machine_status"], f["human_status_label"], "是" if f["is_customer_formal"] else "否",
+              f["review_note"], f["snapshot_status"], f["snapshot_sha256"], f["url"]) for f in findings],
+        )
+        _write_sheet(
+            workbook, "文件核查",
+            ["任务ID", "来源", "文件标题", "规则", "核查项", "核查状态", "原始证据", "建议", "依据链接",
+             "快照SHA256", "原页链接"],
+            [(job_id, r["source_site"], r["title"], r["rule_code"], r["label"], r["status"],
+              r["evidence"], r["advice"], r["reference_url"], r["snapshot_sha256"], r["url"])
+             for r in policy_checks],
+        )
+
+        _write_sheet(
+            workbook, "关联核查",
+            ["任务ID", "文件ID", "快照ID", "文件标题", "类型", "响应核查", "目标地址（仅文本）", "证据", "仍需核实",
+             "检查时间", "快照SHA256", "原页链接"],
+            [(job_id, r["document_id"], r["snapshot_id"], r["title"], r["label"], r["status"],
+              r["target_url"], r["evidence"], r["advice"], r["checked_at"], r["snapshot_sha256"], r["url"])
+             for r in targets],
+        )
 
     date_rows = [(f["source_site"] or f["district"] or UNKNOWN, f["district"], f["source_id"], f["title"], _excel_date(f["authored_date"]),
                   _excel_date(f["published_date"]), _workday_count(f["detail"]),
@@ -519,6 +624,12 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
         "exception": "采集异常，待核验",
         "detail_review": "仅保留页面和链接，待人工核验",
     }
+    date_review_docs = {f["document_id"] for f in findings if f["rule_code"] == "JS-DATE-003"}
+    # 地方任务以实际采集时的观察结论为准，不以当前日历补出历史超期或合规结论。
+    regional_date_codes = {
+        r["document_id"]: r["outcome"] for r in regional_dates
+        if r["snapshot_hash"] == documents.get(r["document_id"], {}).get("snapshot_sha256")
+    }
     all_rows = []
     metadata_rows = []
     for item_result in item_results:
@@ -543,12 +654,18 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
             missing_fields = ["缺失字段记录格式异常"]
         authored = _excel_date(item_result["authored_date"])
         published = _excel_date(item_result["published_date"])
-        if item_result["detail_status"] in ("exception", "detail_review") or any(
+        if item_result["effective_document_id"] in date_review_docs:
+            workdays, time_status = None, "日期口径待核"
+        elif item_result["detail_status"] in ("exception", "detail_review") or any(
             "日期" in field or "时间" in field for field in missing_fields
         ):
             workdays, time_status = None, "待复核"
         else:
             workdays, time_status = _timeliness(authored, published)
+            if item_result["source_label"] in local_coverage and time_status in {"超期", "合规"}:
+                outcome = regional_date_codes.get(item_result["effective_document_id"])
+                if (outcome, time_status) not in {("hit", "超期"), ("pass", "合规")}:
+                    workdays, time_status = None, "待复核"
         number_type, number_year, number_index, combined = _document_number_parts(item_result["page_document_number"])
         header_state = "无表头" if not item_result["header_detected"] else "表头不完整" if missing_fields else "表头完整"
         if item_result["header_detected"] is None or item_result["detail_status"] == "exception":
@@ -807,13 +924,4 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
         ))
     _write_sheet(workbook, "扫描运行记录", ["任务ID", "记录类型", "模式", "状态", "扫描完整度", "结束类型", "记录时间", "开始时间", "结束时间", "已覆盖", "详情检查", "复用/跳过", "预计总数", "预计剩余", "访问次数", "重试次数", "强休息次数", "恢复次数", "当前区县", "当前页", "说明", "最后错误", "参数/详情", "URL", "事件ID"], run_rows)
 
-    temporary_output = output.with_name(f".{output.stem}.{uuid.uuid4().hex}.xlsx")
-    try:
-        workbook.save(temporary_output)
-        xlsx_digest = _file_digest(temporary_output)
-        temporary_output.replace(output)
-        _write_cache_metadata(metadata_path, signature, xlsx_digest)
-        return output
-    finally:
-        if temporary_output.exists():
-            temporary_output.unlink()
+    return _save_export(workbook, output, metadata_path, signature)

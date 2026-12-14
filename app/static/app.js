@@ -132,6 +132,10 @@ async function downloadJobExport(link) {
       throw new Error(payload.detail || `下载失败 ${response.status}`);
     }
     const blob = await response.blob();
+    if (!blob.size || !(response.headers.get('content-type') || '').includes('spreadsheetml.sheet')
+        || (await blob.slice(0, 2).text()) !== 'PK') {
+      throw new Error('未收到有效的 Excel 文件，请刷新任务后重试');
+    }
     const objectUrl = URL.createObjectURL(blob);
     const download = document.createElement('a');
     download.href = objectUrl;
@@ -757,6 +761,16 @@ const PROBLEM_TABS = [
   ['human-excluded', 'human_excluded', '人工排除'],
 ];
 
+function humanDecision(finding) {
+  // 规则确认不是一次人工确认；只保存备注时尤其不能把二者混为一谈。
+  return ({human_confirmed: 'confirmed', human_dismissed: 'dismissed',
+    needs_more_evidence: 'needs_more_evidence'})[finding.human_status] || 'pending';
+}
+function decisionOptions() {
+  return '<option value="pending">未人工复核</option><option value="needs_more_evidence">待补证</option>' +
+    '<option value="confirmed">确认异常</option><option value="dismissed">排除</option>';
+}
+
 function renderProblemCard(finding) {
   const evidence = finding.evidence || finding.page_value || finding.body_value || '暂无证据摘要';
   return `<article class="issue-row">
@@ -766,18 +780,19 @@ function renderProblemCard(finding) {
       <div class="issue-evidence"><span>证据</span><p>${escapeHtml(evidence)}</p></div>
     </div>
     <div class="issue-side"><span class="pill ${finding.is_customer_formal ? 'pill-danger' : finding.review_status === 'dismissed' ? 'pill-neutral' : 'pill-warn'}">${finding.is_customer_formal ? '正式问题' : finding.review_status === 'dismissed' ? '已排除' : '待复核'}</span><small>任务 #${finding.job_id ?? '-'}</small><small>${escapeHtml(fmtTime(finding.created_at))}</small><button type="button" class="btn btn-sm evidence-open" data-id="${finding.id}">查看证据</button></div>
-    <div class="issue-review"><label>复核结论<select class="review-decision" data-id="${finding.id}"><option value="pending">待复核</option><option value="confirmed">确认异常</option><option value="dismissed">排除</option></select></label><label class="review-note-label">复核备注<input class="review-note" data-id="${finding.id}" value="${escapeHtml(finding.review_note || '')}" maxlength="500" placeholder="填写复核依据"></label><button type="button" class="btn btn-primary btn-sm review-save" data-id="${finding.id}">保存</button></div>
+    <div class="issue-review"><label>复核结论<select class="review-decision" data-id="${finding.id}">${decisionOptions()}</select></label><label class="review-note-label">复核备注<input class="review-note" data-id="${finding.id}" value="${escapeHtml(finding.review_note || '')}" maxlength="500" placeholder="填写复核依据"></label><button type="button" class="btn btn-primary btn-sm review-save" data-id="${finding.id}">保存</button></div>
   </article>`;
 }
 
 function bindProblemActions(key) {
-  document.querySelectorAll('.evidence-open').forEach(button => button.addEventListener('click', async () => {
+  $('#generic-body').querySelectorAll('.evidence-open').forEach(button => button.addEventListener('click', async () => {
     try { await openEvidence(Number(button.dataset.id)); } catch (error) { toast(error.message); }
   }));
-  document.querySelectorAll('.review-save').forEach(button => button.addEventListener('click', async () => {
+  $('#generic-body').querySelectorAll('.review-save').forEach(button => button.addEventListener('click', async () => {
     const id = button.dataset.id;
-    const decision = document.querySelector(`.review-decision[data-id="${id}"]`).value;
-    const note = document.querySelector(`.review-note[data-id="${id}"]`).value;
+    const row = button.closest('.issue-review');
+    const decision = row.querySelector('.review-decision').value;
+    const note = row.querySelector('.review-note').value;
     button.disabled = true;
     try {
       await api(`/api/findings/${id}/review`, {method: 'POST', body: JSON.stringify({decision, note})});
@@ -804,8 +819,8 @@ async function renderProblemsView(key) {
       <div class="data-pagination"><span>第 ${queue.page} / ${totalPages} 页</span><div><button type="button" class="btn btn-sm" id="problem-prev" ${queue.page <= 1 ? 'disabled' : ''}>上一页</button><button type="button" class="btn btn-sm" id="problem-next" ${queue.page >= totalPages ? 'disabled' : ''}>下一页</button></div></div></div>`;
     document.querySelectorAll('.problem-tabs [data-nav]').forEach(button => button.addEventListener('click', () => navigate(button.dataset.nav).catch(error => toast(error.message))));
     queue.items.forEach(finding => {
-      const select = document.querySelector(`.review-decision[data-id="${finding.id}"]`);
-      if (select) select.value = finding.review_status;
+      const select = $('#generic-body').querySelector(`.review-decision[data-id="${finding.id}"]`);
+      if (select) select.value = humanDecision(finding);
     });
     bindProblemActions(key);
     $('#problem-prev')?.addEventListener('click', () => { problemPage -= 1; renderProblemsView(key); });
@@ -1150,7 +1165,11 @@ function renderStats(site, job) {
   const findingsTile = $('#stat-findings');
   if (findingsTile) findingsTile.addEventListener('click', () => {
     const panel = $('#findings-panel');
-    if (!panel.hidden) panel.scrollIntoView({behavior: 'smooth'});
+    reviewFilter = 'customer_formal';
+    reviewPage = 1;
+    renderFindings(job.id).then(() => {
+      if (!panel.hidden) panel.scrollIntoView({behavior: 'smooth'});
+    }).catch(error => toast(error.message));
   });
   api(`/api/jobs/${job.id}/item-stats`).then(stats => {
     itemStatsCache[job.id] = stats;
@@ -1234,7 +1253,56 @@ function renderSiteHistory(site) {
   }).join('');
 }
 
-let renderedFindingsJob = null;
+let regionalJob = null, regionalPage = 1, regionalSerial = 0;
+function renderRegional(site, job) {
+  const enabled = ['jiangsu_huaian', 'jiangsu_suqian'].includes(site.key) && !!job;
+  $('#regional-results').hidden = !enabled;
+  const selected = enabled ? job.id : null;
+  if (regionalJob === selected) return;
+  regionalJob = selected;
+  regionalSerial++;
+  regionalPage = 1;
+  $('#regional-panel').open = false;
+  $('#regional-records').replaceChildren();
+  $('#regional-count').textContent = '';
+  if (!enabled) return;
+  $('#regional-title').textContent = site.district + ' · 任务 #' + job.id;
+  $('#regional-all').href = `/api/jobs/${job.id}/export`;
+  $('#regional-formal').href = `/api/jobs/${job.id}/export?scope=formal`;
+}
+async function showRegional(page) {
+  if (!regionalJob || !$('#regional-panel').open) return;
+  const serial = ++regionalSerial;
+  const list = $('#regional-records');
+  list.replaceChildren();
+  $('#regional-prev').disabled = $('#regional-next').disabled = true;
+  $('#regional-count').textContent = '读取任务快照…';
+  $('#regional-page').textContent = '';
+  try {
+    const data = await api(`/api/jobs/${regionalJob}/policy-checks?page=${page}&page_size=10`);
+    if (serial !== regionalSerial || regionalJob !== data.job_id) return;
+    regionalPage = page;
+    const pages = Math.max(1, Math.ceil(data.total / data.page_size));
+    $('#regional-count').textContent = `核查记录 ${fmtNum(data.total)} 项，关联链接待核 ${fmtNum(data.link_review_count)} 项。链接可达不等于已核实全文或政策效力。`;
+    list.innerHTML = data.items.map(row => `<article class="finding-card">
+      <div class="finding-card-header"><span class="finding-district">${escapeHtml(row.status)}</span>
+      <a href="${safeUrl(row.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(row.title)}</a></div>
+      <strong>${escapeHtml(row.label)}</strong> <small>${escapeHtml(row.rule_code)}</small>
+      <p>${escapeHtml(row.evidence)}</p><small>${escapeHtml(row.advice)}</small>
+      ${row.reference_url ? `<a href="${safeUrl(row.reference_url)}" target="_blank" rel="noopener noreferrer">核对依据</a>` : ''}
+    </article>`).join('');
+    $('#regional-page').textContent = `第 ${page} / ${pages} 页`;
+    $('#regional-prev').disabled = page <= 1;
+    $('#regional-next').disabled = page >= pages;
+  } catch (error) {
+    if (serial === regionalSerial) $('#regional-count').textContent = '读取失败：' + error.message;
+  }
+}
+$('#regional-panel').addEventListener('toggle', () => showRegional(1));
+$('#regional-prev').addEventListener('click', () => showRegional(regionalPage - 1));
+$('#regional-next').addEventListener('click', () => showRegional(regionalPage + 1));
+
+let renderedFindingsJob = null, findingsRequest = 0;
 function renderSitePage() {
   const site = siteByKey()[currentSiteKey];
   if (!site) { showView('overview'); return; }
@@ -1257,6 +1325,7 @@ function renderSitePage() {
   renderTech(job);
   renderRail(site, state, job);
   renderSiteHistory(site);
+  renderRegional(site, job);
   if (job) {
     const focusInside = $('#findings-panel').contains(document.activeElement);
     if (!focusInside) renderFindings(job.id).catch(() => {});
@@ -1269,8 +1338,15 @@ function renderSitePage() {
 
 // ---------- 问题复核 ----------
 async function renderFindings(jobId) {
+  const serial = ++findingsRequest;
   const queue = await api(`/api/jobs/${jobId}/review-queue?review_status=${reviewFilter}&page=${reviewPage}&page_size=10`);
+  const site = siteByKey()[currentSiteKey];
+  if (serial !== findingsRequest || !site || displayJobFor(site)?.id !== jobId) return;
   if (renderedFindingsJob !== jobId) { renderedFindingsJob = jobId; }
+  if (queue.page > 1 && !queue.items.length) {
+    reviewPage = Math.max(1, Math.ceil(queue.total / queue.page_size));
+    return renderFindings(jobId);
+  }
   const panel = $('#findings-panel');
   const totalCount = Object.values(queue.counts).reduce((sum, value) => sum + value, 0);
   panel.hidden = totalCount === 0;
@@ -1300,22 +1376,28 @@ async function renderFindings(jobId) {
     const card = document.createElement('article');
     card.className = 'finding-card';
     card.innerHTML = `<div class="finding-card-header"><span class="finding-district">${escapeHtml(finding.district)}</span><a href="${safeUrl(finding.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(finding.title)}</a></div>
-      <div class="finding-content"><div><span class="finding-label">问题</span><strong>${escapeHtml(finding.category)}</strong><p>${escapeHtml(finding.detail)}</p><small>${escapeHtml(finding.human_status_label || '未人工复核')}</small></div><div><span class="finding-label">证据</span><p>${escapeHtml(finding.evidence || '-')}</p></div></div>
-      <div class="finding-controls"><label>复核结论<select class="review-decision" data-id="${finding.id}"><option value="pending">待复核</option><option value="confirmed">确认异常</option><option value="dismissed">排除</option></select></label><label class="review-note-label">备注<input class="review-note" data-id="${finding.id}" value="${escapeHtml(finding.review_note)}" maxlength="500"></label><div class="finding-actions"><button type="button" class="evidence-open" data-id="${finding.id}">定位</button><button type="button" class="review-save" data-id="${finding.id}">保存</button></div></div>`;
+      <div class="finding-content"><div><span class="finding-label">问题</span><strong>${escapeHtml(finding.category)} · ${escapeHtml(finding.rule_code)}</strong><p>${escapeHtml(finding.detail)}</p><small>${escapeHtml(finding.human_status_label || '未人工复核')}</small></div><div><span class="finding-label">证据</span><p>${escapeHtml(finding.evidence || '-')}</p></div></div>
+      <div class="finding-controls"><label>复核结论<select class="review-decision" data-id="${finding.id}">${decisionOptions()}</select></label><label class="review-note-label">备注<input class="review-note" data-id="${finding.id}" value="${escapeHtml(finding.review_note)}" maxlength="500"></label><div class="finding-actions"><button type="button" class="evidence-open" data-id="${finding.id}">定位</button><button type="button" class="review-save" data-id="${finding.id}">保存</button></div></div>`;
     body.appendChild(card);
-    card.querySelector('.review-decision').value = finding.review_status;
+    card.querySelector('.review-decision').value = humanDecision(finding);
   }
-  document.querySelectorAll('.review-save').forEach(button => button.addEventListener('click', async () => {
+  body.querySelectorAll('.review-save').forEach(button => button.addEventListener('click', async () => {
     const id = button.dataset.id;
-    const decision = document.querySelector(`.review-decision[data-id="${id}"]`).value;
-    const note = document.querySelector(`.review-note[data-id="${id}"]`).value;
+    const card = button.closest('.finding-controls');
+    const decision = card.querySelector('.review-decision').value;
+    const note = card.querySelector('.review-note').value;
+    button.disabled = true;
     try {
       await api(`/api/findings/${id}/review`, {method:'POST', body:JSON.stringify({decision, note})});
       toast('复核结论已保存');
-      renderFindings(jobId).catch(() => {});
+      if (displayJobFor(site)?.id === jobId && site.key === currentSiteKey) {
+        await renderFindings(jobId);
+        await poll();
+      }
     } catch (error) { toast(error.message); }
+    finally { button.disabled = false; }
   }));
-  document.querySelectorAll('.evidence-open').forEach(button => button.addEventListener('click', async () => {
+  body.querySelectorAll('.evidence-open').forEach(button => button.addEventListener('click', async () => {
     try { await openEvidence(Number(button.dataset.id)); } catch (error) { toast(error.message); }
   }));
 }

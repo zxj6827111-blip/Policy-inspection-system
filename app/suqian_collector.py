@@ -19,7 +19,8 @@ from app.domain import (
     RelatedLink,
     SafetyPause,
 )
-from app.rules import extract_authored_date, extract_declared_document_numbers
+from app.jiangsu_policy import regional_signature_date
+from app.rules import extract_declared_document_numbers
 from app.safety import SafetyController
 
 
@@ -50,7 +51,7 @@ SUQIAN_REFERENCE_CHANNELS = frozenset({
 SUQIAN_BASE_URL = "https://www.suqian.gov.cn/zcwjk/"
 # 宿迁详情页自有表头口径：无“公开属性”字段；详情页表格无索引号行（索引号取列表接口 C_SYH）。
 SUQIAN_METADATA_LABELS = ("发布机构", "文号", "发文日期", "发布日期")
-SUQIAN_DETAIL_LABELS = ("发布机构", "文号", "发文日期", "有效期", "名称", "主题分类", "附件下载")
+SUQIAN_DETAIL_LABELS = ("发布机构", "文号", "发文日期", "有效性", "名称", "主题分类", "附件下载")
 
 
 def normalize_label(value: str) -> str:
@@ -72,7 +73,7 @@ def suqian_detail_url(record: dict) -> str:
 
 def parse_suqian_timestamp(value: object) -> date | None:
     """宿迁列表接口使用毫秒时间戳，按北京时区（UTC+8）解释以与详情页日期一致。"""
-    if value in (None, "", "0"):
+    if not re.fullmatch(r"[0-9]{12,13}", str(value or "").strip()):
         return None
     try:
         seconds = int(value) / 1000
@@ -184,7 +185,9 @@ class _SuqianBase(BrowserCollector):
                 continue
             # 公共方法自行选取后代链接，禁止再传入 a 节点导致二次查询为空。
             for link in await self._extract_visible_links_from_locator(container, url, area):
-                identity = (link.kind, link.url, link.link_text if not link.url else "")
+                # 相同 URL 的不同锚文也可能是指向错件的证据，不能仅按 URL 折叠。
+                specific = re.search(r"〔|﹝|【|《|[（(\[]\s*(?:19|20)\d{2}", link.link_text)
+                identity = (link.kind, link.url, link.link_text if specific or not link.url else "")
                 if identity not in seen:
                     links.append(link)
                     seen.add(identity)
@@ -224,6 +227,8 @@ class SuqianCollector(_SuqianBase):
         self._total_count: int | None = None
         # 列表接口提供索引号（C_SYH），详情页表格无该行，按 URL 传递。
         self._source_ids: dict[str, str] = {}
+        # 仅按本次列表中的完整详情 URL 关联。不能按同名、发文机关或同一文件名猜测。
+        self._listing: dict[str, dict[str, str]] = {}
 
     @property
     def rendered_hosts(self) -> set[str]:
@@ -282,6 +287,7 @@ class SuqianCollector(_SuqianBase):
             if not records:
                 raise SafetyPause("宿迁市官网列表为空，未核验，禁止按零问题完成")
             self._source_ids.clear()
+            self._listing.clear()
             for record in records:
                 if not isinstance(record, dict):
                     raise SafetyPause("宿迁市官网列表接口返回了非对象记录，采集器需要更新")
@@ -290,6 +296,12 @@ class SuqianCollector(_SuqianBase):
                     if url in self._source_ids:
                         raise SafetyPause("宿迁市官网列表同一详情 URL 重复，无法确认覆盖")
                     self._source_ids[url] = str(record.get("C_SYH") or "").strip()
+                    issue = parse_suqian_timestamp(record.get("C_FWRQ"))
+                    self._listing[url] = {
+                        "listed_document_number": _visible_value(str(record.get("C_WJBH") or "")),
+                        "listed_issue_date": issue.isoformat() if issue else "",
+                        "listed_effectiveness": _visible_value(str(record.get("C_SX") or "")),
+                    }
             self._records = records
             self._total_count = len(records)
             return records
@@ -382,6 +394,8 @@ class SuqianCollector(_SuqianBase):
             body_document_numbers=extract_declared_document_numbers(body_text),
             related_links=links,
             topic_category=values.get("主题分类", ""),
+            effectiveness=values.get("有效性", "") or values.get("时效", ""),
+            **self._listing.get(page.url, {}),
             header_detected=True, missing_metadata_fields=[*missing_fields, *invalid_fields],
         )
         return DetailInspection(
@@ -619,11 +633,13 @@ class SuqianSzfwjCollector(_SuqianBase):
             invalid_fields.append("发文日期（格式无效）")
         body_text = await _body(page, _SZ_BODY)
         # 表格的 <publishtime> 属于公开时间，只有独立落款可提供成文日期。
-        authored = extract_authored_date(body_text, values.get("发布机构", ""))
+        authored = regional_signature_date(body_text, values.get("发布机构", ""))
         links = await self._extract_szfwj_detail_links(page, page.url)
         record = PolicyRecord(
             district="宿迁市", title=title, url=page.url,
             source_id=values.get("索引号", ""),
+            topic_category=values.get("分类", ""),
+            effectiveness=values.get("时效", "") or values.get("有效性", ""),
             source_site=self.target.label, issuing_agency=values.get("发布机构", ""),
             page_document_number=values.get("文号", ""),
             published_date=published, authored_date=authored,

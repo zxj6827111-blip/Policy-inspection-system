@@ -43,7 +43,7 @@ class ReadingLinkageInput:
     http_status: int | None = None
     page_status: str = "unknown"
     page_title: str = ""
-    page_body_length: int = 0
+    page_body_length: int | None = None
     has_no_data_placeholder: bool = False
 
 
@@ -76,7 +76,7 @@ def record_reading_check(db: Database, payload: ReadingLinkageInput) -> ReadingL
                 1 if payload.button_present else 0,
                 _bool_or_none(payload.clickable),
                 payload.target_url, payload.http_status, payload.page_status,
-                payload.page_title, payload.page_body_length,
+                payload.page_title, payload.page_body_length or 0,
                 1 if payload.has_no_data_placeholder else 0,
                 rule_code, machine_status, 1 if allow_output else 0,
                 _evidence_json(evidence), utc_now(), notes,
@@ -91,12 +91,12 @@ def record_reading_check(db: Database, payload: ReadingLinkageInput) -> ReadingL
             doc_status = "failed"  # transient — needs recheck, not formal issue
         else:
             doc_status = "has_issues"
-    elif payload.page_status in TRANSIENT_STATUSES:
+    elif machine_status in {"transient_error", "insufficient_data"} or payload.page_status in TRANSIENT_STATUSES:
         doc_status = "failed"
     with db.connect() as conn:
         conn.execute(
-            "UPDATE policy_documents SET reading_check_status=? WHERE id=?",
-            (doc_status, payload.document_id),
+            "UPDATE policy_documents SET reading_check_status=? WHERE id=? AND (? IS NULL OR last_seen_job_id=?)",
+            (doc_status, payload.document_id, payload.job_id, payload.job_id),
         )
 
     return ReadingLinkageResult(
@@ -130,7 +130,7 @@ def _classify(payload: ReadingLinkageInput) -> tuple[str, str, bool, list[dict[s
     }]
 
     # 1. Transient network issues (403/429/captcha) — NOT formal issues.
-    if payload.page_status in TRANSIENT_STATUSES:
+    if payload.page_status in TRANSIENT_STATUSES or payload.http_status in {401, 403, 408, 429, 493}:
         return (
             "",  # No rule code — transient, not a formal problem.
             "transient_error",
@@ -138,6 +138,10 @@ def _classify(payload: ReadingLinkageInput) -> tuple[str, str, bool, list[dict[s
             evidence,
             f"Transient network issue (page_status={payload.page_status}); not a confirmed problem.",
         )
+
+    if payload.http_status is not None and payload.http_status >= 500:
+        return ("READ-003", "transient_error", False, evidence,
+                f"Service error: HTTP {payload.http_status}; recheck before reporting.")
 
     # 2. READ-001: 按钮不存在.
     if not payload.button_present:
@@ -179,7 +183,7 @@ def _classify(payload: ReadingLinkageInput) -> tuple[str, str, bool, list[dict[s
         )
 
     # 5. READ-005: 200 但显示"暂无数据".
-    if payload.has_no_data_placeholder:
+    if payload.has_no_data_placeholder or payload.page_status == "no_data":
         return (
             "READ-005",
             "confirmed",
@@ -202,6 +206,9 @@ def _classify(payload: ReadingLinkageInput) -> tuple[str, str, bool, list[dict[s
             "Jump succeeded but target page is blank or empty.",
         )
 
+    if (payload.page_status == "unknown"
+            or (payload.page_status == "ok" and payload.page_body_length is None)):
+        return ("", "insufficient_data", False, evidence, "缺少可核实的跳转结果或正文观测。")
     # 7. OK — no finding.
     return (
         "",

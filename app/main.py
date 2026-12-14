@@ -3,10 +3,12 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
@@ -31,8 +33,11 @@ from app.config import (
     targets_for_site,
 )
 from app.db import Database, utc_now
-from app.exporter import export_job
-from app.task_snapshot import REVIEW_COUNT_HELP, attach_review_counts, finding_rows, regional_link_reviews
+from app.exporter import download_bytes
+from app.regional_targets import regional_targets
+from app.task_snapshot import (
+    REVIEW_COUNT_HELP, attach_review_counts, finding_rows, regional_link_reviews, regional_policy_checks,
+)
 from app.putuo_body import clean_putuo_body_text
 from app.findings_model import (
     EFFECTIVE_FINDING_SQL,
@@ -718,13 +723,14 @@ async def delete_job(
 async def download_export(
     job_id: int,
     request: Request,
+    scope: Literal["all", "formal"] = "all",
     user: CurrentUser = Depends(require_login),
     auth: AuthService = Depends(get_auth_service),
 ):
     if not user.has_capability("export:read") and not user.has_role("admin"):
         raise HTTPException(403, "权限不足")
     try:
-        output = await run_in_threadpool(export_job, db, job_id)
+        filename, content = await run_in_threadpool(download_bytes, db, job_id, formal_only=scope == "formal")
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
     ip, ua = _client_meta(request)
@@ -733,13 +739,36 @@ async def download_export(
         action="jobs.export",
         resource_type="job",
         resource_id=str(job_id),
-        detail={"file": output.name},
+        detail={"file": filename, "scope": scope},
         ip=ip,
         user_agent=ua,
     )
-    return FileResponse(
-        output, filename=output.name, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    return Response(
+        content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+                 "Cache-Control": "private, no-store"},
     )
+
+
+@app.get("/api/jobs/{job_id}/policy-checks")
+def policy_checks(
+    job_id: int,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    _user: CurrentUser = Depends(require_login),
+):
+    """按任务快照查看核查底稿，非问题数量，不从全局最新政策表补数据。"""
+    with db.connect() as conn:
+        conn.execute("BEGIN")
+        if not conn.execute("SELECT 1 FROM scan_jobs WHERE id=? AND deleted_at IS NULL", (job_id,)).fetchone():
+            raise HTTPException(404, "任务不存在")
+        rows = regional_policy_checks(conn, job_id) + regional_targets(conn, job_id)
+        offset = (page - 1) * page_size
+        return {
+            "job_id": job_id, "page": page, "page_size": page_size, "total": len(rows),
+            "items": rows[offset:offset + page_size],
+            "link_review_count": len(regional_link_reviews(conn, job_id)),
+        }
 
 
 @app.get("/api/jobs/{job_id}/findings")
@@ -2055,6 +2084,18 @@ async def exclude_recon_endpoint(
 
 # ===================== M5: Reading Linkage / Media / Interpretation / Rectification =====================
 
+def _check_observation_scope(job_id: int | None, document_id: int) -> None:
+    if job_id is not None:
+        with db.connect() as conn:
+            bound = conn.execute(
+                """SELECT 1 FROM document_snapshots d JOIN scan_jobs j ON j.id=d.job_id
+                   WHERE d.document_id=? AND d.job_id=? AND j.deleted_at IS NULL""",
+                (document_id, job_id),
+            ).fetchone()
+        if not bound:
+            raise HTTPException(400, "该任务中没有可核实的文件快照")
+
+
 class ReadingCheckRequest(BaseModel):
     job_id: int | None = None
     button_label: str = ""
@@ -2065,7 +2106,7 @@ class ReadingCheckRequest(BaseModel):
     http_status: int | None = None
     page_status: str = "unknown"
     page_title: str = ""
-    page_body_length: int = 0
+    page_body_length: int | None = Field(default=None, ge=0)
     has_no_data_placeholder: bool = False
 
 
@@ -2079,6 +2120,7 @@ async def record_reading_check_endpoint(
 ):
     """Record a reading/handling linkage check for a document (M5)."""
     from app.reading_linkage import ReadingLinkageInput, record_reading_check
+    _check_observation_scope(payload.job_id, doc_id)
     result = record_reading_check(db, ReadingLinkageInput(
         document_id=doc_id, job_id=payload.job_id,
         button_label=payload.button_label, button_selector=payload.button_selector,
@@ -2193,7 +2235,9 @@ async def create_interpretation_endpoint(
     auth: AuthService = Depends(get_auth_service),
 ):
     """Create a policy interpretation record for a document (M5)."""
-    from app.interpretation import InterpretationInput, create_interpretation
+    from app.interpretation import INTERPRETATION_TYPES, InterpretationInput, create_interpretation
+    if payload.interpretation_type not in {*INTERPRETATION_TYPES, "unknown"}:
+        raise HTTPException(400, "不支持的解读类型")
     interp_id = create_interpretation(db, InterpretationInput(
         document_id=doc_id, interpretation_type=payload.interpretation_type,
         interpretation_url=payload.interpretation_url, title=payload.title,
@@ -2220,9 +2264,12 @@ class InterpretationCheckRequest(BaseModel):
     image_status: str = "unknown"
     has_video: bool | None = None
     video_status: str = "unknown"
-    page_body_length: int = 0
+    page_body_length: int | None = Field(default=None, ge=0)
     is_empty_page: bool = False
     published_at_present: bool | None = None
+    matched_target: bool | None = None
+    target_url_mismatch: bool = False
+    interpretation_type: str = ""
 
 
 @app.post("/api/interpretations/{interp_id}/check")
@@ -2235,6 +2282,13 @@ async def record_interpretation_check_endpoint(
 ):
     """Record a check for a policy interpretation (M5)."""
     from app.interpretation import InterpretationCheckInput, record_interpretation_check
+    with db.connect() as conn:
+        source = conn.execute(
+            "SELECT document_id,interpretation_type FROM policy_interpretations WHERE id=?", (interp_id,)
+        ).fetchone()
+    if not source:
+        raise HTTPException(404, "解读记录不存在")
+    _check_observation_scope(payload.job_id, source["document_id"])
     result = record_interpretation_check(db, InterpretationCheckInput(
         interpretation_id=interp_id, job_id=payload.job_id,
         link_status=payload.link_status, http_status=payload.http_status,
@@ -2243,6 +2297,8 @@ async def record_interpretation_check_endpoint(
         page_body_length=payload.page_body_length,
         is_empty_page=payload.is_empty_page,
         published_at_present=payload.published_at_present,
+        matched_target=payload.matched_target, target_url_mismatch=payload.target_url_mismatch,
+        interpretation_type=payload.interpretation_type or source["interpretation_type"],
     ))
     ip, ua = _client_meta(request)
     auth.audit(

@@ -65,7 +65,7 @@ class InterpretationCheckInput:
     image_status: str = "unknown"
     has_video: bool | None = None
     video_status: str = "unknown"
-    page_body_length: int = 0
+    page_body_length: int | None = None
     is_empty_page: bool = False
     published_at_present: bool | None = None
     # R-P0-2: 补齐 INTERP-002/004/008 判定所需输入（与 rule_versions 声明对齐）
@@ -102,7 +102,8 @@ def create_interpretation(db: Database, payload: InterpretationInput) -> int:
                 payload.target_document_id,
                 payload.target_doc_number or doc_number,
                 payload.target_title or title,
-                1 if match_confidence >= MATCH_CONFIDENCE_THRESHOLD else 0,
+                None if any(e["type"] == "no_signals" for e in match_evidence)
+                else int(match_confidence >= MATCH_CONFIDENCE_THRESHOLD),
                 match_confidence,
                 json.dumps(match_evidence, ensure_ascii=False),
             ),
@@ -216,7 +217,7 @@ def record_interpretation_check(
                 payload.interpretation_id, payload.job_id, payload.link_status, payload.http_status,
                 _bool_or_none(payload.has_image), payload.image_status,
                 _bool_or_none(payload.has_video), payload.video_status,
-                payload.page_body_length, 1 if payload.is_empty_page else 0,
+                payload.page_body_length or 0, 1 if payload.is_empty_page else 0,
                 _bool_or_none(payload.published_at_present),
                 rule_code, machine_status, 1 if allow_output else 0,
                 json.dumps(evidence, ensure_ascii=False), utc_now(), notes,
@@ -248,7 +249,14 @@ def _classify_check(
         "page_body_length": payload.page_body_length,
         "is_empty_page": payload.is_empty_page,
         "published_at_present": payload.published_at_present,
+        "matched_target": payload.matched_target,
+        "target_url_mismatch": payload.target_url_mismatch,
+        "interpretation_type": payload.interpretation_type,
     }]
+    if (payload.link_status in {"blocked", "captcha", "rate_limited"}
+            or payload.http_status in {401, 403, 408, 429, 493}
+            or (payload.http_status is not None and payload.http_status >= 500)):
+        return ("", "transient_error", False, evidence, "访问受限或响应暂不可用，待核；不能判定解读失效。")
 
     # INTERP-001: 解读链接失效 (HTTP error or page missing).
     if payload.link_status in ("missing", "error", "not_found"):
@@ -265,7 +273,7 @@ def _classify_check(
         return ("INTERP-005", "confirmed", True, evidence, f"Interpretation image failed (status={payload.image_status}).")
 
     # INTERP-007: 解读页面空白.
-    if payload.is_empty_page or (
+    if payload.link_status == "blank" or payload.is_empty_page or (
         payload.link_status == "ok" and payload.page_body_length == 0
     ):
         return ("INTERP-007", "confirmed", True, evidence, "Interpretation page is blank.")
@@ -286,7 +294,8 @@ def _classify_check(
     if payload.interpretation_type and payload.interpretation_type not in INTERPRETATION_TYPES:
         return ("INTERP-008", "confirmed", True, evidence, f"Interpretation type '{payload.interpretation_type}' is not recognized.")
 
-    # OK — no finding.
+    if payload.page_body_length is None or payload.link_status == "unknown":
+        return ("", "insufficient_data", False, evidence, "未取得完整解读正文响应证据。")
     return ("", "ok", False, evidence, "Interpretation check OK.")
 
 
