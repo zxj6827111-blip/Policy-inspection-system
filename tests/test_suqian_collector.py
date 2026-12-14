@@ -139,7 +139,7 @@ class SuqianDetailPage:
             return SuqianFakeLocator(items=self.table_rows or [], count=1 if self.table_rows else 0)
         if selector == "#zoomcon, .article-content-body":
             return SuqianFakeLocator(self.zoomcon, count=1 if self.zoomcon else 0)
-        if selector == "#fujian a, span.fujian a":
+        if selector == "#fujian, span.fujian, .table_ysj table":
             return SuqianFakeLocator(items=self.fujian_items, count=1 if self.fujian_items else 0)
         if selector == "a":
             return SuqianFakeLocator(items=[])
@@ -397,7 +397,7 @@ class SzfwjDetailPage:
             return SzfwjFakeLocator(items=items, count=1 if items else 0)
         if selector == "#zoomcon, .article-content .article":
             return SzfwjFakeLocator(self.zoomcon, count=1 if self.zoomcon else 0)
-        if selector in ("table a[href]", "#zoomcon a[href]"):
+        if selector in ("table.table_content, #fujian, span.fujian", "#zoomcon, .article-content .article, .textNew"):
             return SzfwjFakeLocator(items=self.link_items, count=1 if self.link_items else 0)
         if selector == "a":
             return SzfwjFakeLocator(items=[])

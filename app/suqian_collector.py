@@ -6,9 +6,10 @@ from datetime import date, datetime, timedelta, timezone
 from urllib import robotparser
 from urllib.parse import urljoin, urlparse
 
+from bs4 import BeautifulSoup
 from playwright.async_api import Browser, Page
 
-from app.collector import BrowserCollector, extract_labeled_value, parse_iso_date
+from app.collector import BrowserCollector, classify_related_link, extract_labeled_value, is_attachment_url, parse_iso_date
 from app.config import ScanTarget
 from app.domain import (
     DetailInspection,
@@ -18,7 +19,7 @@ from app.domain import (
     RelatedLink,
     SafetyPause,
 )
-from app.rules import extract_declared_document_numbers
+from app.rules import extract_authored_date, extract_declared_document_numbers
 from app.safety import SafetyController
 
 
@@ -30,7 +31,22 @@ SUQIAN_CHANNEL_PREFIXES = {
     "4d79b50ea5684d4b8b63643a46ff6071": "xqbmzc",  # 县区部门政策
     "ea5a76d7d10b413e877769583af8ba3f": "zcwj",    # 市级政策文件
     "c7b7132d5d1648d2b053fd3a8cab52bf": "suyu",    # 宿豫
+    # 直接比对 /zcwjk/zcwj/list_{30,44,292}.shtml 的公开 href 与 JSONP 条目，
+    # 不按机关名猜路径。这里是同站地方栏目，不是独立县区站点。
+    "06f3b56d874a41e79653e1a92e32ad47": "sucq",
+    "5d648aa2e13f42c0b22a3d3623d525f1": "shuyx",
+    "fad307633e094b3fa4e4118ab3fe98f0": "sihx",
+    "5bcc4e7820c24153969074a0f96ee796": "siyx",
+    "f205499c4c3f406ca6c338f0b83a1eb9": "hbxq",
+    "281e7a5a29bc4c059957186d1a4d7ff3": "jjkfq",
+    "4b96ae3965c2477ca348a8474ed04f38": "yanghe",
+    "5ce274dfd9504b7e9bea3fe62c59baa8": "ssipac",
 }
+# 这些频道包含上级来源，不等于已逐篇认定发文层级。无详情地址仍列未核。
+SUQIAN_REFERENCE_CHANNELS = frozenset({
+    "08e0206d8f1642baaca6db6bde9ccf0d", "8bc36c0ce35a4006aa9211ba6d950757",
+    "8dd8f56a15b441c8a4f3f59f48c1021f", "f8caf00282104e9d9d5432d737828655",
+})
 SUQIAN_BASE_URL = "https://www.suqian.gov.cn/zcwjk/"
 # 宿迁详情页自有表头口径：无“公开属性”字段；详情页表格无索引号行（索引号取列表接口 C_SYH）。
 SUQIAN_METADATA_LABELS = ("发布机构", "文号", "发文日期", "发布日期")
@@ -49,7 +65,7 @@ def suqian_detail_url(record: dict) -> str:
     if not prefix:
         return ""
     raw_url = str(record.get("URL") or "").strip()
-    if not raw_url:
+    if not re.fullmatch(r"\d{6}/[A-Za-z0-9_-]+\.shtml", raw_url):
         return ""
     return SUQIAN_BASE_URL + prefix + "/" + raw_url
 
@@ -87,7 +103,6 @@ def suqian_list_item(record: dict, page_number: int, item_index: int, target: Sc
         # 站外记录（县区/上级机构）：保留列表计数，标记跳过详情。
         url = f"{SUQIAN_BASE_URL}unresolved/{record.get('MANUSCRIPT_METADATA_ID') or item_index}.shtml"
     published = parse_suqian_timestamp(record.get("PUBLISHED_TIME"))
-    authored = parse_suqian_timestamp(record.get("C_FWRQ"))
     return PolicyListItem(
         district="宿迁市",
         page_number=page_number,
@@ -97,14 +112,108 @@ def suqian_list_item(record: dict, page_number: int, item_index: int, target: Sc
         published_date=published,
         source_site=target.label,
         source_key=target.key,
-        source_channel_id=target.channel_id,
+        source_channel_id=str(record.get("CHANNEL_ID") or "").strip(),
         stable_id=suqian_identity(target.key, record),
         api_record_id=str(record.get("MANUSCRIPT_METADATA_ID") or ""),
         doc_flag="" if urlparse(url).netloc.lower() == SUQIAN_HOST and "/unresolved/" not in url else "external",
     )
 
 
-class SuqianCollector(BrowserCollector):
+_INVISIBLE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
+_RELATED = "aside, .zcjd, #zcjd, #xggj, #xggj1, .policy-interpretation, .related-links"
+_ZC_BODY = "#zoomcon, .article-content-body"
+_SZ_BODY = "#zoomcon, .article-content .article"
+
+
+def _visible_value(value: str) -> str:
+    return _INVISIBLE.sub("", value or "").strip()
+
+
+def _require_detail_url(url: str, *, government: bool) -> None:
+    parts = urlparse(url)
+    if government:
+        expected = r"/cnsq/szfwj"
+    else:
+        expected = r"/zcwjk/(?:" + "|".join(SUQIAN_CHANNEL_PREFIXES.values()) + ")"
+    if (parts.scheme != "https" or parts.netloc.lower() != SUQIAN_HOST
+            or not re.fullmatch(expected + r"/\d{6}/[A-Za-z0-9_-]+\.shtml", parts.path)):
+        raise ItemReviewRequired("宿迁详情地址不属已核验栏目，未访问或未采信", "detail_scope")
+
+
+async def _body(page: Page, selector: str) -> str:
+    # 不能把整页（含文号标签、导航、其他文件）混入正文。
+    for scope in (selector, ".textNew"):
+        loc = page.locator(scope)
+        if await loc.count():
+            text = _visible_value(await loc.first.inner_text())
+            if text:
+                return text
+    return ""
+
+
+class _SuqianBase(BrowserCollector):
+    def _detail_link_scopes(self) -> dict[str, str]:
+        government = self.target.key == "suqian_szfwj"
+        return {
+            "详情页附件": "table.table_content, #fujian, span.fujian" if government else
+                          "#fujian, span.fujian, .table_ysj table",
+            "详情页正文": (_SZ_BODY if government else _ZC_BODY) + ", .textNew",
+            "详情页关联": _RELATED,
+        }
+
+    def _classify_scoped_link(self, source_area: str, label: str, context: str, url: str) -> str:
+        title = normalize_label(label)
+        if title in {"首页", "返回首页", "更多", "更多>>", "上一条", "下一条", "返回"}:
+            return ""
+        if url and (urlparse(url).path in {"", "/"} or urlparse(url).path.endswith("/index.shtml")):
+            return ""
+        if is_attachment_url(url) or "文件下载" in title:
+            return "附件"
+        if re.search("政策解读|政策简明问答|文字解读|图文解读|图解政策|一图读懂", title):
+            return "政策解读"
+        if source_area == "详情页关联" and "政策解读" in context:
+            return "政策解读"
+        return classify_related_link(title, url)
+
+    async def _scoped_links(self, page: Page, url: str) -> list[RelatedLink]:
+        links = []
+        seen = set()
+        for area, selector in self._detail_link_scopes().items():
+            container = page.locator(selector)
+            if not await container.count():
+                continue
+            # 公共方法自行选取后代链接，禁止再传入 a 节点导致二次查询为空。
+            for link in await self._extract_visible_links_from_locator(container, url, area):
+                identity = (link.kind, link.url, link.link_text if not link.url else "")
+                if identity not in seen:
+                    links.append(link)
+                    seen.add(identity)
+        return links
+
+    async def _open(self, url: str, title: str, *, government: bool) -> DetailInspection:
+        _require_detail_url(url, government=government)
+        assert self.context
+        page = await self.context.new_page()
+        try:
+            response = await self.safe_goto(page, url)
+            if not response or response.status >= 400:
+                status = f"HTTP {response.status}" if response else "无响应"
+                raise ItemReviewRequired(f"宿迁详情页不可用：{status}", "detail_load")
+            _require_detail_url(page.url, government=government)
+            if urlparse(url).path != urlparse(page.url).path:
+                raise ItemReviewRequired("宿迁详情跳转到其他文件，未采信", "detail_identity")
+            await page.wait_for_timeout(1000)
+            parse = self._parse_szfwj_detail if government else self._parse_suqian_detail
+            detail = await parse(page, title)
+            if detail.record is None:
+                raise ItemReviewRequired("宿迁未识别政策模板，详情未核验", "detail_template")
+            await self._precheck_detail_links(page, detail.record.related_links)
+            return detail
+        finally:
+            await page.close()
+
+
+class SuqianCollector(_SuqianBase):
     """宿迁市政策文件库采集器：单发 JSONP 全量列表，详情页表格按标签提取。"""
 
     def __init__(self, browser: Browser, safety: SafetyController, target: ScanTarget):
@@ -124,6 +233,8 @@ class SuqianCollector(BrowserCollector):
         assert self.page
         response = await self.safe_goto(self.page, f"https://{SUQIAN_HOST}/robots.txt")
         content_type = ((await response.header_value("content-type")) if response else "") or ""
+        if response and response.status == 493:
+            raise SafetyPause("宿迁官网响应 HTTP 493，未取得访问条件，列表未核验")
         if not response or response.status != 200 or "text/plain" not in content_type.lower():
             # robots.txt 未发布或被替换为普通页面时，不应阻断主扫描。
             self._robots = None
@@ -168,11 +279,16 @@ class SuqianCollector(BrowserCollector):
                 raise SafetyPause("宿迁市官网列表接口数据结构发生变化（JSON 解析失败），采集器需要更新") from exc
             if not isinstance(records, list):
                 raise SafetyPause("宿迁市官网列表接口数据结构发生变化（非数组），采集器需要更新")
+            if not records:
+                raise SafetyPause("宿迁市官网列表为空，未核验，禁止按零问题完成")
+            self._source_ids.clear()
             for record in records:
                 if not isinstance(record, dict):
                     raise SafetyPause("宿迁市官网列表接口返回了非对象记录，采集器需要更新")
                 url = suqian_detail_url(record)
                 if url:
+                    if url in self._source_ids:
+                        raise SafetyPause("宿迁市官网列表同一详情 URL 重复，无法确认覆盖")
                     self._source_ids[url] = str(record.get("C_SYH") or "").strip()
             self._records = records
             self._total_count = len(records)
@@ -207,40 +323,12 @@ class SuqianCollector(BrowserCollector):
 
     async def open_item(self, item: PolicyListItem) -> DetailInspection:
         if item.doc_flag == "external":
-            # 站外记录（县区/上级机构）：保留列表计数，不打开详情，不产生问题。
-            return DetailInspection(record=None, header_detected=False)
-        assert self.context
-        detail_page = await self.context.new_page()
-        try:
-            response = await self.safe_goto(detail_page, item.url)
-            await detail_page.wait_for_timeout(1000)
-            if response and response.status >= 400:
-                raise ItemReviewRequired(
-                    f"详情页返回 HTTP {response.status}", "detail_load"
-                )
-            detail = await self._parse_suqian_detail(detail_page, item.title)
-            if detail.record is not None:
-                await self._precheck_detail_links(detail_page, detail.record.related_links)
-            return detail
-        finally:
-            await detail_page.close()
+            group = "上级关联频道" if item.source_channel_id in SUQIAN_REFERENCE_CHANNELS else "未映射频道或详情地址异常"
+            raise ItemReviewRequired(f"宿迁{group}（{item.source_channel_id}）：仅有列表，详情未核验", "detail_scope")
+        return await self._open(item.url, item.title, government=False)
 
     async def open_detail_url(self, _district: str, url: str, fallback_title: str) -> DetailInspection:
-        assert self.context
-        detail_page = await self.context.new_page()
-        try:
-            response = await self.safe_goto(detail_page, url)
-            await detail_page.wait_for_timeout(1000)
-            if response and response.status >= 400:
-                raise ItemReviewRequired(
-                    f"详情页返回 HTTP {response.status}", "detail_load"
-                )
-            detail = await self._parse_suqian_detail(detail_page, fallback_title)
-            if detail.record is not None:
-                await self._precheck_detail_links(detail_page, detail.record.related_links)
-            return detail
-        finally:
-            await detail_page.close()
+        return await self._open(url, fallback_title, government=False)
 
     async def _parse_suqian_detail(self, page: Page, fallback_title: str) -> DetailInspection:
         text = await page.locator("body").inner_text()
@@ -257,12 +345,14 @@ class SuqianCollector(BrowserCollector):
             title = fallback_title
         values = await self._extract_suqian_table_values(page)
         # 发布日期在正文头部区域，非表格行，单独提取。
-        raw_published = extract_labeled_value(text, "发布日期")
+        date_node = page.locator(".article-attr .date")
+        date_text = await date_node.first.inner_text() if await date_node.count() else text
+        raw_published = extract_labeled_value(date_text, "发布日期")
         published = parse_iso_date(raw_published.strip()[:10]) if raw_published else None
         # 表头检测：元数据表格中的 发布机构/文号/发文日期 至少命中两项，
         # 避免仅含“发布日期”字样的普通新闻页被误判为政策详情。
         table_labels = ("发布机构", "文号", "发文日期")
-        table_hits = sum(1 for label in table_labels if values.get(label))
+        table_hits = sum(1 for label in table_labels if label in values)
         header_detected = table_hits >= 2
         if not header_detected:
             return DetailInspection(record=None, header_detected=False)
@@ -278,12 +368,7 @@ class SuqianCollector(BrowserCollector):
         if raw_authored and not authored:
             invalid_fields.append("发文日期（格式无效）")
 
-        body_locator = page.locator("#zoomcon, .article-content-body")
-        body_text = (
-            await body_locator.first.inner_text()
-            if await body_locator.count()
-            else text
-        )
+        body_text = await _body(page, _ZC_BODY)
         links = await self._extract_suqian_detail_links(page, page.url)
         record = PolicyRecord(
             district="宿迁市", title=title, url=page.url,
@@ -299,6 +384,7 @@ class SuqianCollector(BrowserCollector):
         )
         return DetailInspection(
             record=record, header_detected=True, missing_fields=missing_fields, invalid_fields=invalid_fields,
+            review_reason="" if body_text else "未提取到独立正文，需人工核验，未判定通过",
         )
 
     async def _extract_suqian_table_values(self, page: Page) -> dict[str, str]:
@@ -322,22 +408,16 @@ class SuqianCollector(BrowserCollector):
         values: dict[str, str] = {}
         for row in pairs:
             for pair in row:
-                label = str(pair.get("label") or "").strip()
+                label = normalize_label(str(pair.get("label") or "")).rstrip("：:")
                 if not label:
                     continue
-                value = str(pair.get("value") or "").strip()
+                value = _visible_value(str(pair.get("value") or ""))
                 if label not in values:
                     values[label] = value
         return values
 
     async def _extract_suqian_detail_links(self, page: Page, url: str) -> list[RelatedLink]:
-        links: list[RelatedLink] = []
-        fujian = page.locator("#fujian a, span.fujian a")
-        if await fujian.count():
-            for related in await self._extract_visible_links_from_locator(fujian, url, "详情页附件"):
-                if related.kind:
-                    links.append(related)
-        return links
+        return await self._scoped_links(page, url)
 
 
 # ==================== 宿迁市政府文件栏目（信息公开体系） ====================
@@ -348,16 +428,20 @@ SUQIAN_SZFWJ_BASE = "https://www.suqian.gov.cn/cnsq/szfwj/"
 def parse_szfwj_list_page(html: str, page_number: int, target: ScanTarget) -> list[PolicyListItem]:
     """解析 szfwj 列表页 <li><a>标题</a> <span>日期</span></li> 结构。"""
     items: list[PolicyListItem] = []
-    pattern = re.compile(
-        r'<a\s+href="(/cnsq/szfwj/\d{6}/[^"]+\.shtml)"[^>]*title=[\'"]([^\'"]*)[\'"][^>]*>.*?</a>\s*<span>([\d-]+)</span>',
-        re.DOTALL,
-    )
-    for index, match in enumerate(pattern.finditer(html)):
-        path, title, raw_date = match.group(1), match.group(2).strip(), match.group(3).strip()
-        if not title:
+    soup = BeautifulSoup(html, "html.parser")
+    for entry in soup.select("li"):
+        anchor = entry.select_one("a[href]")
+        if not anchor:
             continue
-        url = "https://www.suqian.gov.cn" + path
-        published = parse_iso_date(raw_date) if raw_date else None
+        url = urljoin(SUQIAN_SZFWJ_BASE, str(anchor.get("href") or "").strip())
+        if not re.fullmatch(re.escape(SUQIAN_SZFWJ_BASE) + r"\d{6}/[A-Za-z0-9_-]+\.shtml", url):
+            continue
+        title = _visible_value(anchor.get("title") or anchor.get_text(strip=True))
+        if not title:
+            raise SafetyPause("宿迁市政府文件列表条目无标题，未核验")
+        stamp = anchor.find_next_sibling("span")
+        published = parse_iso_date(stamp.get_text(strip=True)) if stamp else None
+        index = len(items)
         items.append(
             PolicyListItem(
                 district="宿迁市",
@@ -375,7 +459,7 @@ def parse_szfwj_list_page(html: str, page_number: int, target: ScanTarget) -> li
     return items
 
 
-class SuqianSzfwjCollector(BrowserCollector):
+class SuqianSzfwjCollector(_SuqianBase):
     """宿迁市政府文件栏目采集器：静态分页列表 + c1 表格详情解析。"""
 
     # szfwj 详情页 c1 标签实际值：名称/索引号/分类/发布机构/发文日期/文号/关键词/文件下载/时效。
@@ -400,6 +484,8 @@ class SuqianSzfwjCollector(BrowserCollector):
         assert self.page
         response = await self.safe_goto(self.page, f"https://{SUQIAN_HOST}/robots.txt")
         content_type = ((await response.header_value("content-type")) if response else "") or ""
+        if response and response.status == 493:
+            raise SafetyPause("宿迁官网响应 HTTP 493，未取得访问条件，列表未核验")
         if not response or response.status != 200 or "text/plain" not in content_type.lower():
             self._robots = None
             return
@@ -437,15 +523,22 @@ class SuqianSzfwjCollector(BrowserCollector):
             )
             if total_match:
                 total_pages = int(total_match.group(1))
-                self._total_count = int(total_match.group(3))
+                total_count = int(total_match.group(3))
+                if (int(total_match.group(2)) != page_number or total_count <= 0
+                        or self._declared_pages not in (None, total_pages)
+                        or self._total_count not in (None, total_count)):
+                    raise SafetyPause("宿迁市政府文件列表页号、总量或分页不一致，未确认覆盖")
+                self._total_count = total_count
                 self._declared_pages = total_pages
                 if page_number > total_pages:
                     raise SafetyPause(
                         f"宿迁市政府文件列表请求页码超出范围：{page_number}/{total_pages}"
                     )
-            elif page_number > 1:
+            else:
                 raise SafetyPause("宿迁市政府文件列表页数声明缺失，采集器需要更新")
             items = parse_szfwj_list_page(text, page_number, self.target)
+            if not items:
+                raise SafetyPause("宿迁市政府文件声明范围中列表为空，未确认覆盖")
             self._current_page = page_number
             self._current_items = items
             return items
@@ -460,8 +553,6 @@ class SuqianSzfwjCollector(BrowserCollector):
 
     async def select_district(self, _district: str) -> None:
         await self._fetch_page(1)
-        if not self._current_items and self._total_count in (None, 0):
-            self._total_count = 0
 
     async def estimated_total(self) -> int:
         return self._total_count or 0
@@ -494,34 +585,10 @@ class SuqianSzfwjCollector(BrowserCollector):
             page_number += 1
 
     async def open_item(self, item: PolicyListItem) -> DetailInspection:
-        assert self.context
-        detail_page = await self.context.new_page()
-        try:
-            response = await self.safe_goto(detail_page, item.url)
-            await detail_page.wait_for_timeout(1000)
-            if response and response.status >= 400:
-                raise ItemReviewRequired(f"详情页返回 HTTP {response.status}", "detail_load")
-            detail = await self._parse_szfwj_detail(detail_page, item.title)
-            if detail.record is not None:
-                await self._precheck_detail_links(detail_page, detail.record.related_links)
-            return detail
-        finally:
-            await detail_page.close()
+        return await self._open(item.url, item.title, government=True)
 
     async def open_detail_url(self, _district: str, url: str, fallback_title: str) -> DetailInspection:
-        assert self.context
-        detail_page = await self.context.new_page()
-        try:
-            response = await self.safe_goto(detail_page, url)
-            await detail_page.wait_for_timeout(1000)
-            if response and response.status >= 400:
-                raise ItemReviewRequired(f"详情页返回 HTTP {response.status}", "detail_load")
-            detail = await self._parse_szfwj_detail(detail_page, fallback_title)
-            if detail.record is not None:
-                await self._precheck_detail_links(detail_page, detail.record.related_links)
-            return detail
-        finally:
-            await detail_page.close()
+        return await self._open(url, fallback_title, government=True)
 
     async def _parse_szfwj_detail(self, page: Page, fallback_title: str) -> DetailInspection:
         text = await page.locator("body").inner_text()
@@ -541,15 +608,16 @@ class SuqianSzfwjCollector(BrowserCollector):
         published = parse_iso_date(values.get("发文日期", "")[:10])
         if values.get("发文日期") and not published:
             invalid_fields.append("发文日期（格式无效）")
-        body_locator = page.locator("#zoomcon, .article-content .article")
-        body_text = await body_locator.first.inner_text() if await body_locator.count() else text
+        body_text = await _body(page, _SZ_BODY)
+        # 表格的 <publishtime> 属于公开时间，只有独立落款可提供成文日期。
+        authored = extract_authored_date(body_text, values.get("发布机构", ""))
         links = await self._extract_szfwj_detail_links(page, page.url)
         record = PolicyRecord(
             district="宿迁市", title=title, url=page.url,
             source_id=values.get("索引号", ""),
             source_site=self.target.label, issuing_agency=values.get("发布机构", ""),
             page_document_number=values.get("文号", ""),
-            published_date=published, authored_date=None,
+            published_date=published, authored_date=authored,
             body_text=body_text,
             body_document_numbers=extract_declared_document_numbers(body_text),
             related_links=links,
@@ -557,6 +625,7 @@ class SuqianSzfwjCollector(BrowserCollector):
         )
         return DetailInspection(
             record=record, header_detected=True, missing_fields=missing_fields, invalid_fields=invalid_fields,
+            review_reason="" if body_text else "未提取到独立正文，需人工核验，未判定通过",
         )
 
     async def _extract_szfwj_table_values(self, page: Page) -> dict[str, str]:
@@ -577,20 +646,11 @@ class SuqianSzfwjCollector(BrowserCollector):
         )
         values: dict[str, str] = {}
         for pair in pairs:
-            label = normalize_label(str(pair.get("label") or ""))
+            label = normalize_label(str(pair.get("label") or "")).rstrip("：:")
             if not label or label in values:
                 continue
-            values[label] = str(pair.get("value") or "").strip()
+            values[label] = _visible_value(str(pair.get("value") or ""))
         return values
 
     async def _extract_szfwj_detail_links(self, page: Page, url: str) -> list[RelatedLink]:
-        links: list[RelatedLink] = []
-        # 文件下载行的 doc/pdf 附件
-        for selector in ("table a[href]", "#zoomcon a[href]"):
-            locator = page.locator(selector)
-            if not await locator.count():
-                continue
-            for related in await self._extract_visible_links_from_locator(locator, url, "详情页附件"):
-                if related.kind and related.url not in {link.url for link in links}:
-                    links.append(related)
-        return links
+        return await self._scoped_links(page, url)

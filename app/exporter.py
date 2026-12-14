@@ -25,7 +25,7 @@ from app.task_snapshot import UNKNOWN, finding_rows, snapshot_fields
 HEAD_FILL = PatternFill("solid", fgColor="1F4E78")
 ALERT_FILL = PatternFill("solid", fgColor="FCE4D6")
 LARGE_SHEET_ROW_THRESHOLD = 5_000
-EXPORT_CACHE_VERSION = 4
+EXPORT_CACHE_VERSION = 5
 
 _WORKDAY_CALENDAR = WorkdayCalendar(provider=is_workday)
 _FALLBACK_WORKDAY_CALENDAR = WorkdayCalendar()
@@ -417,6 +417,17 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
         source = sources[0]
         totals_by_district.setdefault(source, int(job["estimated_total"]))
         examined_by_district.setdefault(source, int(job["examined_count"]))
+    local_coverage = {}
+    for entry in item_results:
+        if not str(entry.get("target_key") or "").startswith(("huaian_", "suqian_")):
+            continue
+        if entry["page_number"] == 0 and entry["item_index"] < 0:
+            continue
+        counts = local_coverage.setdefault(entry["source_label"], {"checked": 0, "review": 0})
+        if entry["detail_status"] in ("checked_complete", "checked_incomplete"):
+            counts["checked"] += 1
+        elif entry["detail_status"] in ("exception", "detail_review"):
+            counts["review"] += 1
     summary_rows = []
     for source in sources:
         source_categories = [
@@ -430,9 +441,17 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
         source_processed = int(source_actions.get("processed", 0))
         source_skipped = int(source_actions.get("skipped", 0))
         source_remaining = max(source_total - source_examined, 0)
+        label = coverage_label
+        if source in local_coverage:
+            counts = local_coverage[source]
+            source_processed = counts["checked"]
+            source_skipped = max(source_examined - source_processed, 0)
+            label = f"列表{coverage_label}；详情待核 {counts['review']} 条"
+            if (counts["review"] or source_remaining or coverage_label != "完整") and source_categories == [("无已发现问题", 0)]:
+                source_categories = [("暂无正式问题，仍有待核", 0)]
         for category, count in source_categories:
             summary_rows.append((
-                source, category, count, job["status"], coverage_label, source_examined,
+                source, category, count, job["status"], label, source_examined,
                 source_processed, source_skipped, source_total, source_remaining,
                 job["pause_reason"] or job["last_error"],
             ))
@@ -489,7 +508,8 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
         "reused_baseline_no_header": "基线复用（无表头 PASS）",
         "reused_current_detail": "当期 URL 复用（有表头）",
         "reused_current_no_header": "当期 URL 复用（无表头 PASS）",
-        "exception": "详情异常，待复测",
+        "exception": "采集异常，待核验",
+        "detail_review": "仅保留页面和链接，待人工核验",
     }
     all_rows = []
     metadata_rows = []
@@ -515,10 +535,15 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
             missing_fields = ["缺失字段记录格式异常"]
         authored = _excel_date(item_result["authored_date"])
         published = _excel_date(item_result["published_date"])
-        workdays, time_status = _timeliness(authored, published)
+        if item_result["detail_status"] in ("exception", "detail_review") or any(
+            "日期" in field or "时间" in field for field in missing_fields
+        ):
+            workdays, time_status = None, "待复核"
+        else:
+            workdays, time_status = _timeliness(authored, published)
         number_type, number_year, number_index, combined = _document_number_parts(item_result["page_document_number"])
         header_state = "无表头" if not item_result["header_detected"] else "表头不完整" if missing_fields else "表头完整"
-        if item_result["header_detected"] is None:
+        if item_result["header_detected"] is None or item_result["detail_status"] == "exception":
             header_state = "未知"
         position = item_result["item_index"]
         all_rows.append((
@@ -528,7 +553,8 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
             authored, item_result["page_document_number"], published, item_result["issuing_agency"],
             "、".join(missing_fields), workdays, time_status, number_type, number_year, number_index, combined,
             issue_codes, issue_details, len(doc_findings), status_names.get(item_result["detail_status"], item_result["detail_status"]),
-            item_result["baseline_job_id"] or "", item_result["reason"], item_result["url"],
+            item_result["baseline_job_id"] or "", item_result["reason"],
+            "" if "/zcwjk/unresolved/" in item_result["url"] else item_result["url"],
         ))
         for problem in doc_findings:
             if problem["category"] != "元数据问题" and not problem["rule_code"].startswith("META-"):

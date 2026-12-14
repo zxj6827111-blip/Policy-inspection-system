@@ -95,6 +95,8 @@ class DetailInspection:
     header_detected: bool
     missing_fields: list[str] = field(default_factory=list)
     invalid_fields: list[str] = field(default_factory=list)
+    # Preserve scoped links even if the article cannot be evaluated as an original policy.
+    review_reason: str = ""
 
 
 @dataclass

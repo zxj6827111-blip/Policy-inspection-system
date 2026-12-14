@@ -838,7 +838,7 @@ class Repository:
             )
 
     def record_scan_exception(
-        self, job_id: int, item: PolicyListItem, category: str, message: str
+        self, job_id: int, item: PolicyListItem, category: str, message: str, *, needs_review: bool = False,
     ) -> None:
         """保存单条政策异常，不写入不完整的政策正文。"""
         now = utc_now()
@@ -846,12 +846,12 @@ class Repository:
             conn.execute(
                 """INSERT INTO scan_exceptions(job_id,district,page_number,item_index,title,url,category,
                 first_error,last_error,status,retry_count,first_seen_at,last_checked_at,resolved_at)
-                VALUES(?,?,?,?,?,?,?,?,?,'pending',0,?,?,NULL)
+                VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,NULL)
                 ON CONFLICT(job_id,url) DO UPDATE SET district=excluded.district,page_number=excluded.page_number,
                 item_index=excluded.item_index,title=excluded.title,category=excluded.category,
-                last_error=excluded.last_error,status='pending',last_checked_at=excluded.last_checked_at,resolved_at=NULL""",
+                last_error=excluded.last_error,status=excluded.status,last_checked_at=excluded.last_checked_at,resolved_at=NULL""",
                 (job_id, item.district, item.page_number, item.item_index, item.title, item.url, category,
-                 message, message, now, now),
+                 message, message, "review_required" if needs_review else "pending", now, now),
             )
 
     def pending_scan_exceptions(self, job_id: int, district: str) -> list[dict]:

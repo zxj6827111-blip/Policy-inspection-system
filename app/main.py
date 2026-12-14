@@ -530,6 +530,15 @@ async def get_job(job_id: int, _user: CurrentUser = Depends(require_login)):
             (job_id,),
         ).fetchall()
         payload = dict(job)
+        payload["detail_review_count"] = conn.execute(
+            """SELECT COUNT(*) FROM scan_item_results WHERE job_id=?
+               AND NOT (page_number=0 AND item_index<0)
+               AND detail_status IN ('detail_review','exception')""", (job_id,),
+        ).fetchone()[0]
+        payload["list_coverage_status"] = payload["coverage_status"]
+        payload["detail_coverage_status"] = (
+            "review_required" if payload["detail_review_count"] else payload["coverage_status"]
+        )
         payload.update(compute_counts_from_rows([dict(r) for r in rows]))
         attach_review_counts(conn, [payload])
     payload["count_definitions"] = {**COUNT_FIELD_HELP, **REVIEW_COUNT_HELP}
@@ -605,7 +614,8 @@ async def item_stats(job_id: int, _user: CurrentUser = Depends(require_login)):
         raise HTTPException(404, "任务不存在")
     with db.connect() as conn:
         rows = conn.execute(
-            "SELECT detail_status,COUNT(*) AS count FROM scan_item_results WHERE job_id=? GROUP BY detail_status",
+            """SELECT detail_status,COUNT(*) AS count FROM scan_item_results WHERE job_id=?
+               AND NOT (page_number=0 AND item_index<0) GROUP BY detail_status""",
             (job_id,),
         ).fetchall()
     counts = {row["detail_status"]: int(row["count"]) for row in rows}
@@ -618,6 +628,7 @@ async def item_stats(job_id: int, _user: CurrentUser = Depends(require_login)):
         "baseline_reused": counts.get("reused_baseline_detail", 0) + counts.get("reused_baseline_no_header", 0),
         "current_url_reused": counts.get("reused_current_detail", 0) + counts.get("reused_current_no_header", 0),
         "exception": counts.get("exception", 0),
+        "detail_review": counts.get("detail_review", 0),
         "by_status": counts,
     }
 

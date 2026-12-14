@@ -7,6 +7,7 @@ from dataclasses import asdict
 from datetime import date, timedelta
 from typing import Any, Callable
 
+from app.config import SCAN_TARGETS
 from app.domain import Finding, PolicyRecord
 from app.extractors.document_roles import extract_document_roles
 from app.findings_model import (
@@ -68,6 +69,29 @@ def extract_document_numbers(text: str) -> list[str]:
     return found
 
 
+# 排除正文引用时须保留未归一化的前后文。“根据苏政发〔…〕”中的“根据”
+# 也会被代字正则吃掉；先清洗前缀再识别，将误当独立发文字号。
+_REFERENCE_PREFIX = re.compile(
+    r"^(?:另见|参见|详见|见|根据|按照|依据|依照|遵照|转发|现转发|贯彻|落实|引用|收悉|关于转发|附件|原文|所引)"
+)
+_REFERENCE_LEAD = re.compile(
+    r"(?:根据|依据|按照|遵照|依照|贯彻|落实|转发|引用|参见|详见|附件|收悉|文件精神|[》）])[:：（(，,]*$"
+)
+_REFERENCE_TAIL = re.compile(r"^(?:的?(?:有关|相关)?(?:要求|规定|精神|通知|批复)|已收悉|收悉|执行|实施|号文)")
+
+
+def _reference_line(lines: list[str], index: int, candidate: str, labeled: bool) -> bool:
+    compact = re.sub(r"\s+", "", candidate)
+    if _REFERENCE_PREFIX.match(compact) or compact.startswith(("（", "(")):
+        return True
+    previous = re.sub(r"\s+", "", lines[index - 1]) if index else ""
+    if _REFERENCE_LEAD.search(previous):
+        return True
+    if not labeled and index + 1 < len(lines):
+        return bool(_REFERENCE_TAIL.match(lines[index + 1]))
+    return False
+
+
 def extract_declared_document_numbers(
     text: str,
     *,
@@ -76,12 +100,8 @@ def extract_declared_document_numbers(
 ) -> list[str]:
     """提取正文开头声明的本文文号，排除表格、附件和正文引用文号。"""
     found: list[str] = []
-    nonempty = 0
-    for raw_line in (text or "").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        nonempty += 1
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    for nonempty, line in enumerate(lines, 1):
         if nonempty > max_nonempty_lines:
             break
 
@@ -89,6 +109,8 @@ def extract_declared_document_numbers(
         if not label and nonempty > max_standalone_lines:
             continue
         candidate = line[label.end():] if label else line
+        if _reference_line(lines, nonempty - 1, candidate, label is not None):
+            continue
         matches = list(DOC_NUMBER_RE.finditer(candidate))
         if len(matches) != 1:
             continue
@@ -459,6 +481,26 @@ class EvaluatedFindings(list[Finding]):
         self.outcomes = dict.fromkeys(RULE_VERSIONS, "not_run")
 
 
+def _metadata_complete(record: PolicyRecord) -> bool:
+    # 必须与采集入口的结构化模板、真实取值同时相符，不能只凭没有生成缺失项就销号。
+    if not record.header_detected or record.missing_metadata_fields:
+        return False
+    common = bool(record.issuing_agency.strip() and record.page_document_number.strip() and record.published_date)
+    if not common:
+        return False
+    if record.district == "宿迁市":
+        if record.source_site == SCAN_TARGETS["suqian_zcwj"].label:
+            return bool(record.authored_date)
+        if record.source_site == SCAN_TARGETS["suqian_szfwj"].label:
+            return bool(record.source_id.strip())
+    if record.district == "淮安市" and record.source_site in {
+        target.label for target in SCAN_TARGETS.values() if target.collector_type == "huaian"
+    }:
+        return bool(record.source_id.strip())
+    return bool(record.source_id.strip() and record.authored_date and record.topic_category.strip()
+                and record.disclosure_attribute.strip())
+
+
 def evaluate_record(
     record: PolicyRecord,
     agency_rows: list[dict],
@@ -471,11 +513,7 @@ def evaluate_record(
     outcomes = findings.outcomes
     outcomes["META-001"] = "not_applicable" if not record.header_detected else "insufficient"
     # Only complete, actually populated fields can close a previous missing-header finding.
-    if record.header_detected and not record.missing_metadata_fields and all((
-        record.source_id.strip(), record.issuing_agency.strip(), record.page_document_number.strip(),
-        record.authored_date, record.published_date, record.topic_category.strip(),
-        record.disclosure_attribute.strip(),
-    )):
+    if _metadata_complete(record):
         outcomes["META-001"] = "pass"
     outcomes["DOC-001"] = outcomes["DOC-002"] = outcomes["DOC-003"] = "insufficient"
     outcomes["DATE-001"] = outcomes["DATE-002"] = "insufficient"
