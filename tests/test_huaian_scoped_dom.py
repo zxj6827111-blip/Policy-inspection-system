@@ -184,3 +184,24 @@ async def test_huaian_mobile_disclosure_template_does_not_use_nav_or_hidden_rows
     assert detail.record.page_document_number == "淮政办发〔2026〕10号"
     assert detail.record.published_date == date(2026, 7, 28)
     assert [a.url for a in detail.record.related_links] == [DOC, TEXT, GRAPHIC]
+
+
+@pytest.mark.asyncio
+async def test_unrendered_link_does_not_suppress_actual_missing_header_field(page, collector):
+    data = json.dumps([{"url": TEXT, "name": "政策解读"}])
+    await page.set_content(NAV + """
+        <table class="wk1">
+          <tr><td class="wz1">公开日期</td><td>2026-07-28</td></tr>
+          <tr><td class="wz1">发布机构</td><td>市政府办公室</td></tr>
+          <tr><td class="wz1">索引号</td><td>测试索引号</td></tr>
+        </table>
+        <div class="wz3">此处只有正式正文</div>""" + f"<script>var podecip={data};</script>")
+    detail = await collector._parse_huaian_detail(page, "某通知")
+    assert detail.header_detected and detail.missing_fields == ["文号"]
+    assert not detail.review_reason
+    link, = detail.record.related_links
+    assert not link.visible
+    await collector._precheck_detail_links(page, [link])
+    assert link.check_result["error_type"] == "not_rendered"
+    assert link.check_result["review_status"] == "manual_review"
+    assert link.check_result["source_page_url"] == NOTICE and link.check_result["url"] == TEXT

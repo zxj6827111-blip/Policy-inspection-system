@@ -455,3 +455,10 @@ async def test_huaian_conflicting_visible_headers_need_review():
     collector = HuaianCollector(None, None, SCAN_TARGETS["huaian_government"])
     with pytest.raises(ItemReviewRequired, match="冲突"):
         await collector._parse_huaian_detail(page, "测试")
+
+
+def test_huaian_explicit_link_without_path_keeps_exact_url_and_identity():
+    collector = HuaianCollector(None, None, SCAN_TARGETS["huaian_government"])
+    url = "https://www.huaian.gov.cn/col/file/xxgk/m/123/abc.html"
+    item = collector._item_from_record(sample_record(id="", link=url, path=""), 1, 0)
+    assert item.url == url and item.stable_id == f"huaian_government|url:{url}"

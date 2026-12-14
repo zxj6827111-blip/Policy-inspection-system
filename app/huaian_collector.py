@@ -181,7 +181,7 @@ class HuaianCollector(BrowserCollector):
         record_id = record.get("id")
         if record_id is not None and str(record_id).strip() != "":
             return f"{self.target.key}|id:{record_id}"
-        raw_url = str(record.get("path") or "").strip()
+        raw_url = str(record.get("link") or record.get("path") or "").strip()
         if not raw_url:
             raise SafetyPause("淮安市官网列表记录缺少稳定身份（id/path），采集器需要更新")
         return f"{self.target.key}|url:{urljoin(record.get('domain') or self.list_url, raw_url)}"
@@ -190,13 +190,10 @@ class HuaianCollector(BrowserCollector):
         title = str(record.get("title") or "").strip()
         path = str(record.get("path") or "").strip()
         domain = str(record.get("domain") or "").strip()
-        if not title or not path:
-            raise SafetyPause("淮安市官网列表记录缺少标题或详情地址，采集器需要更新")
         link = str(record.get("link") or "").strip()
-        if link:
-            url = urljoin(domain, link)
-        else:
-            url = urljoin(domain, path)
+        if not title or not (link or path):
+            raise SafetyPause("淮安市官网列表记录缺少标题或详情地址，采集器需要更新")
+        url = urljoin(domain, link or path)
         # 外链记录（非本域/子域/县区可信域）保留在列表计数中，但不打开详情。
         trusted = _trusted_detail_url(url)
         published = parse_huaian_date(str(record.get("release_time") or ""))
@@ -340,12 +337,12 @@ class HuaianCollector(BrowserCollector):
 
     async def open_item(self, item: PolicyListItem) -> DetailInspection:
         if item.doc_flag == "external":
-            raise ItemReviewRequired("淮安列表指向非本站来源，未打开详情", "detail_external")
+            raise ItemReviewRequired("淮安列表指向非本站来源，未打开详情", "detail_scope")
         return await self.open_detail_url(item.district, item.url, item.title)
 
     async def open_detail_url(self, _district: str, url: str, fallback_title: str) -> DetailInspection:
         if not _trusted_detail_url(url):
-            raise ItemReviewRequired("淮安详情来源未核实，未打开详情", "detail_external")
+            raise ItemReviewRequired("淮安详情来源未核实，未打开详情", "detail_scope")
         assert self.context
         page = await self.context.new_page()
         try:
@@ -476,7 +473,9 @@ class HuaianCollector(BrowserCollector):
             reasons.append("转载，需核对原发文件")
         elif not has_table:
             reasons.append("无可确认的原发文件表头")
-        if any(not link.visible for link in links):
+        # Unrendered links carry manual_review in their own check_result. They
+        # must not suppress independent, well-evidenced checks on the article.
+        if reasons and any(not link.visible for link in links):
             reasons.append("存在仅声明未呈现的关联链接")
         record = PolicyRecord(
             district="淮安市", title=title, url=page.url,
