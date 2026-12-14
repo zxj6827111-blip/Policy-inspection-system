@@ -1139,12 +1139,12 @@ function renderStats(site, job) {
   try { gen = JSON.parse(job.generation_stats_json || '{}'); } catch { gen = {}; }
   const discovered = gen.discovered ?? job.estimated_total;
   const added = gen.new ?? 0;
-  const reused = gen.reused ?? job.skipped_count;
   const cached = itemStatsCache[job.id];
+  const reused = cached?.baseline_reused ?? gen.reused;
   row.innerHTML = `
     <div class="stat"><span class="label">发现条目</span><div class="value num">${discovered != null ? fmtNum(discovered) : '?'}</div></div>
     <div class="stat"><span class="label">新增</span><div class="value num">${fmtNum(added)}</div></div>
-    <div class="stat"><span class="label">基线复用</span><div class="value num">${fmtNum(reused)}</div><div class="hint">未开详情直接复用</div></div>
+    <div class="stat"><span class="label">基线复用</span><div class="value num" id="stat-baseline-reused">${reused == null ? '…' : fmtNum(reused)}</div><div class="hint">未开详情直接复用</div></div>
     <div class="stat"><span class="label">表头完整</span><div class="value num" id="stat-header">${cached ? fmtNum(cached.complete_header) : '…'}</div><div class="hint" id="stat-header-hint">${cached ? `缺字段 ${fmtNum(cached.incomplete_header)} · 待核 ${fmtNum((cached.detail_review || 0) + (cached.exception || 0))} ${cached.no_header_pass ? '· 无表头 PASS ' + fmtNum(cached.no_header_pass) : ''}` : '读取中'}</div></div>
     <div class="stat"><span class="label">客户正式问题</span><div class="value num link" id="stat-findings">${fmtNum(job.formal_finding_count != null ? job.formal_finding_count : 0)}</div><div class="hint">线索合计 ${fmtNum(job.finding_total_count != null ? job.finding_total_count : job.finding_count)} · 点击复核 ↓</div></div>`;
   const findingsTile = $('#stat-findings');
@@ -1156,6 +1156,7 @@ function renderStats(site, job) {
     itemStatsCache[job.id] = stats;
     const header = $('#stat-header'), hint = $('#stat-header-hint');
     if (!header) return;
+    $('#stat-baseline-reused').textContent = fmtNum(stats.baseline_reused);
     header.textContent = fmtNum(stats.complete_header);
     hint.textContent = `缺字段 ${fmtNum(stats.incomplete_header)} · 待核 ${fmtNum((stats.detail_review || 0) + (stats.exception || 0))} ${stats.no_header_pass ? '· 无表头 PASS ' + fmtNum(stats.no_header_pass) : ''}`;
   }).catch(() => {});

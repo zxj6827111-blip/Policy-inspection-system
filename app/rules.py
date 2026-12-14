@@ -75,7 +75,8 @@ _REFERENCE_PREFIX = re.compile(
     r"^(?:另见|参见|详见|见|根据|按照|依据|依照|遵照|转发|现转发|贯彻|落实|引用|收悉|关于转发|附件|原文|所引)"
 )
 _REFERENCE_LEAD = re.compile(
-    r"(?:根据|依据|按照|遵照|依照|贯彻|落实|转发|引用|参见|详见|附件|收悉|文件精神|[》）])[:：（(，,]*$"
+    r"(?:根据|依据|按照|遵照|依照|贯彻|落实|转发|引用|参见|详见|附件|收悉|文件精神)[:：（(，,]*$"
+    r"|^(?:根据|依据|按照|遵照|依照|参见|详见|引用|转发|现转发)[^。；]*[》）][:：（(，,]*$"
 )
 _REFERENCE_TAIL = re.compile(r"^(?:的?(?:有关|相关)?(?:要求|规定|精神|通知|批复)|已收悉|收悉|执行|实施|号文)")
 
@@ -85,7 +86,7 @@ def _reference_line(lines: list[str], index: int, candidate: str, labeled: bool)
     if _REFERENCE_PREFIX.match(compact) or compact.startswith(("（", "(")):
         return True
     previous = re.sub(r"\s+", "", lines[index - 1]) if index else ""
-    if _REFERENCE_LEAD.search(previous):
+    if not labeled and _REFERENCE_LEAD.search(previous):
         return True
     if not labeled and index + 1 < len(lines):
         return bool(_REFERENCE_TAIL.match(lines[index + 1]))

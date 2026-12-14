@@ -1015,6 +1015,10 @@ class JobManager:
             record, self.db.agency_rules(target.district), calendar,
             knowledge=self._knowledge_for_district(target.district),
         )
+        if target.key == "suqian_szfwj" and not record.published_date:
+            # 文号与独立落款仍可查；普通发文日期并非可靠公开时间，也不以列表日期补齐。
+            inspection.review_reason = "缺少唯一可核实的公开时间，时效待人工核验，其他字段按现有证据检查"
+            return findings, "detail_review", inspection.review_reason
         if record.missing_metadata_fields:
             return findings, "checked_incomplete", "详情页表头字段不完整，已记录 META-001 并继续既有检查"
         return findings, "checked_complete", "详情页表头完整"

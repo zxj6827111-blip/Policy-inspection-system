@@ -122,7 +122,7 @@ def suqian_list_item(record: dict, page_number: int, item_index: int, target: Sc
 _INVISIBLE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
 _RELATED = "aside, .zcjd, #zcjd, #xggj, #xggj1, .policy-interpretation, .related-links"
 _ZC_BODY = "#zoomcon, .article-content-body"
-_SZ_BODY = "#zoomcon, .article-content .article"
+_SZ_BODY = "#zoomcon, .article-content .article .article-body"
 
 
 def _visible_value(value: str) -> str:
@@ -323,7 +323,7 @@ class SuqianCollector(_SuqianBase):
 
     async def open_item(self, item: PolicyListItem) -> DetailInspection:
         if item.doc_flag == "external":
-            group = "上级关联频道" if item.source_channel_id in SUQIAN_REFERENCE_CHANNELS else "未映射频道或详情地址异常"
+            group = "未映射频道（含上级来源，层级未核）" if item.source_channel_id in SUQIAN_REFERENCE_CHANNELS else "未映射频道或详情地址异常"
             raise ItemReviewRequired(f"宿迁{group}（{item.source_channel_id}）：仅有列表，详情未核验", "detail_scope")
         return await self._open(item.url, item.title, government=False)
 
@@ -344,9 +344,12 @@ class SuqianCollector(_SuqianBase):
         if not title:
             title = fallback_title
         values = await self._extract_suqian_table_values(page)
-        # 发布日期在正文头部区域，非表格行，单独提取。
+        # 发布日期只取页头；正文引用以前文件的发布日期不能填充本件。
+        body_text = await _body(page, _ZC_BODY)
         date_node = page.locator(".article-attr .date")
-        date_text = await date_node.first.inner_text() if await date_node.count() else text
+        date_text = await date_node.first.inner_text() if await date_node.count() else (
+            text.partition(body_text)[0] if body_text else text
+        )
         raw_published = extract_labeled_value(date_text, "发布日期")
         published = parse_iso_date(raw_published.strip()[:10]) if raw_published else None
         # 表头检测：元数据表格中的 发布机构/文号/发文日期 至少命中两项，
@@ -368,11 +371,10 @@ class SuqianCollector(_SuqianBase):
         if raw_authored and not authored:
             invalid_fields.append("发文日期（格式无效）")
 
-        body_text = await _body(page, _ZC_BODY)
         links = await self._extract_suqian_detail_links(page, page.url)
         record = PolicyRecord(
             district="宿迁市", title=title, url=page.url,
-            source_id=self._source_ids.get(page.url, "") or extract_labeled_value(text, "索引号") or "",
+            source_id=self._source_ids.get(page.url, "") or values.get("索引号", ""),
             source_site=self.target.label, issuing_agency=values.get("发布机构", ""),
             page_document_number=values.get("文号", ""),
             published_date=published, authored_date=authored,
@@ -396,10 +398,10 @@ class SuqianCollector(_SuqianBase):
             """trs => trs.map(tr => {
                 const out = [];
                 const ths = Array.from(tr.querySelectorAll('th'));
-                const tds = Array.from(tr.querySelectorAll('td'));
-                for (let i = 0; i < ths.length && i < tds.length; i++) {
+                for (let i = 0; i < ths.length; i++) {
                     const label = (ths[i].innerText || '').trim().replace(/[:：]+$/, '').trim();
-                    const value = (tds[i].innerText || '').trim();
+                    const next = ths[i].nextElementSibling;
+                    const value = next?.tagName === 'TD' ? (next.innerText || '').trim() : '';
                     if (label) out.push({label, value});
                 }
                 return out;
@@ -463,7 +465,7 @@ class SuqianSzfwjCollector(_SuqianBase):
     """宿迁市政府文件栏目采集器：静态分页列表 + c1 表格详情解析。"""
 
     # szfwj 详情页 c1 标签实际值：名称/索引号/分类/发布机构/发文日期/文号/关键词/文件下载/时效。
-    # 其中“发文日期”即公开日期（页面无独立“公开日期”行）。
+    # 普通「发文日期」不证明公开时间，必须保留值单元格内的语义标签。
     SZFWJ_REQUIRED_LABELS = ("索引号", "发布机构", "文号", "发文日期")
 
     def __init__(self, browser: Browser, safety: SafetyController, target: ScanTarget):
@@ -599,14 +601,21 @@ class SuqianSzfwjCollector(_SuqianBase):
         if not title:
             title = fallback_title
         values = await self._extract_szfwj_table_values(page)
-        header_detected = any(label in values for label in self.SZFWJ_REQUIRED_LABELS)
+        header_detected = sum(label in values for label in self.SZFWJ_REQUIRED_LABELS) >= 2
         if not header_detected:
             return DetailInspection(record=None, header_detected=False)
 
         missing_fields = [label for label in self.SZFWJ_REQUIRED_LABELS if not values.get(label)]
         invalid_fields = []
-        published = parse_iso_date(values.get("发文日期", "")[:10])
-        if values.get("发文日期") and not published:
+        dates = {
+            parse_iso_date(values[label][:10])
+            for label in ("<publishtime>", "公开日期", "发布日期", "发布时间", "公开时间")
+            if values.get(label)
+        }
+        published = next(iter(dates)) if len(dates) == 1 else None
+        if published and "发文日期" not in values:
+            missing_fields.remove("发文日期")
+        if values.get("发文日期") and not parse_iso_date(values["发文日期"][:10]):
             invalid_fields.append("发文日期（格式无效）")
         body_text = await _body(page, _SZ_BODY)
         # 表格的 <publishtime> 属于公开时间，只有独立落款可提供成文日期。
@@ -640,7 +649,9 @@ class SuqianSzfwjCollector(_SuqianBase):
                 const next = cells[idx + 1];
                 return {
                     label: (el.innerText || '').trim(),
-                    value: next ? (next.innerText || '').trim() : '',
+                    published: next && !next.classList.contains('c1')
+                        ? (next.querySelector('publishtime')?.innerText || '').trim() : '',
+                    value: next && !next.classList.contains('c1') ? (next.innerText || '').trim() : '',
                 };
             })"""
         )
@@ -650,6 +661,8 @@ class SuqianSzfwjCollector(_SuqianBase):
             if not label or label in values:
                 continue
             values[label] = _visible_value(str(pair.get("value") or ""))
+            if label == "发文日期" and pair.get("published"):
+                values["<publishtime>"] = _visible_value(str(pair["published"]))
         return values
 
     async def _extract_szfwj_detail_links(self, page: Page, url: str) -> list[RelatedLink]:
