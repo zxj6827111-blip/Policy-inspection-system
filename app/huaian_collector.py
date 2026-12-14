@@ -542,7 +542,9 @@ class HuaianCollector(BrowserCollector):
 
 def _is_interpretation(title: str) -> bool:
     name = comparable_title(title)
-    return secondary_role(name) and not re.match(r"^[（(【\[]?(转载|转发自|转自)", name) or bool(re.search(
+    if re.match(r"^[（(【\[]?(转载|转发自|转自)", name):
+        return False
+    return secondary_role(name) or bool(re.search(
         r"一图读懂|(?:政策|图文|文字)解读(?:$|[:《(]|[A-Za-z0-9])|图解[《:：]|》的?解读", name
     ))
 

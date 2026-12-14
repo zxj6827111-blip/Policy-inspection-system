@@ -82,8 +82,8 @@ def regional_signature_date(text: str, issuing_agency: str = "") -> date | None:
 
 def _norm_num(raw: str) -> str:
     value = compact(raw)
-    for left, right in ("[]", "【】", "()", "﹝﹞", "〔〕"):
-        value = value.replace(left, "〔").replace(right, "〕")
+    # A bracket around an entire citation is not the bracket surrounding its year.
+    value = re.sub(r"[〔﹝\[【(]((?:19|20)\d{2})[〕﹞\]】)](?=\d{1,4}号)", r"〔\1〕", value)
     return re.sub(r"〕0+(\d+号)", r"〕\1", value)
 
 

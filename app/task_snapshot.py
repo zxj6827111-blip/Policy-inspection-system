@@ -255,6 +255,8 @@ def regional_policy_checks(conn: sqlite3.Connection, job_id: int) -> list[dict]:
         document = snapshot_fields(raw) if raw else {}
         meta = dict(document_id=item["document_id"], source_site=item["source_label"],
                     title=item["title"], url=item["url"], snapshot_sha256=digest)
+        if "/zcwjk/unresolved/" in (meta["url"] or ""):
+            meta["url"] = ""
         payload = item["checks_json"] or ""
         if (document.get("snapshot_status") == "available" and digest == item["snapshot_hash"]
                 and document["source_site"] == item["site_scope"] == item["source_label"]
