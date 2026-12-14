@@ -139,7 +139,7 @@ class HuaianDetailPage:
         if selector == "table.wk1 tr, table.xxgk_table tr":
             return HuaianFakeLocator(items=self.table_rows or [], count=1 if self.table_rows else 0)
         if selector == ".wz3":
-            return HuaianFakeLocator(self.wz3, count=1 if self.wz3 else 0)
+            return HuaianFakeLocator(self.wz3, count=1 if self.wz3 else 0, items=[{"text": self.wz3, "image": False}])
         if selector == "#podecipDiv":
             return HuaianFakeLocator(items=self.interpret_items, count=1 if self.interpret_items else 0)
         if selector == "a":
@@ -179,12 +179,13 @@ async def test_huaian_detail_extracts_own_header_fields():
 
 
 @pytest.mark.asyncio
-async def test_huaian_detail_no_header_passes():
+async def test_huaian_detail_no_header_keeps_text_for_review():
     page = HuaianDetailPage(table_rows=[], wz3="无表头的页面正文")
     collector = HuaianCollector(None, None, SCAN_TARGETS["huaian_government"])
     detail = await collector._parse_huaian_detail(page, "后备标题")
     assert detail.header_detected is False
-    assert detail.record is None
+    assert detail.record.body_text == "无表头的页面正文"
+    assert detail.review_reason == "无可确认的原发文件表头"
 
 
 @pytest.mark.asyncio
@@ -393,3 +394,45 @@ async def test_huaian_iter_items_resume_skips_previous_items():
     assert [item.stable_id for item in items] == [
         "huaian_government|id:b", "huaian_government|id:c", "huaian_government|id:d",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [
+    {"value": {"list": []}},
+    {"value": {"total": 0, "list": [sample_record()]}},
+    {"value": {"total": 1, "list": []}},
+])
+async def test_huaian_invalid_total_is_not_a_verified_empty_page(payload):
+    collector = HuaianCollector(None, FakeHuaianApiSafety(), SCAN_TARGETS["huaian_government"])
+    collector.context = type("Context", (), {"request": FakeHuaianApiRequest({1: payload})})()
+    with pytest.raises(SafetyPause):
+        await collector.select_district("淮安市")
+
+
+@pytest.mark.asyncio
+async def test_huaian_external_or_unknown_never_passes():
+    from app.domain import ItemReviewRequired
+
+    collector = HuaianCollector(None, None, SCAN_TARGETS["huaian_government"])
+    item = collector._item_from_record(sample_record(link="https://example.invalid/item.html"), 1, 0)
+    with pytest.raises(ItemReviewRequired, match="未打开详情"):
+        await collector.open_item(item)
+    with pytest.raises(ItemReviewRequired, match="未打开详情"):
+        await collector.open_detail_url("淮安市", item.url, item.title)
+    with pytest.raises(ItemReviewRequired, match="未识别"):
+        await collector._parse_huaian_detail(HuaianDetailPage(), item.title)
+
+
+@pytest.mark.asyncio
+async def test_huaian_interpretation_with_grid_is_not_missing_original_number():
+    page = HuaianDetailPage(
+        table_rows=[table_row("发布机构：", "市人社局", "文号", "", "公开日期", "2026-06-09")],
+        wz3="政策说明",
+    )
+    collector = HuaianCollector(None, None, SCAN_TARGETS["huaian_bureaus"])
+    detail = await collector._parse_huaian_detail(page, "关于《人才补贴的通知》的政策解读")
+    assert not detail.header_detected and not detail.missing_fields
+    assert detail.record.issuing_agency == "市人社局"
+    assert "政策解读" in detail.review_reason
+    original = await collector._parse_huaian_detail(page, "关于开展政策解读工作的通知")
+    assert original.header_detected and "文号" in original.missing_fields
