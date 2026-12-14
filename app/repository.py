@@ -98,7 +98,7 @@ def _machine_policy(conn, code: str, version: str, machine: str, manual: bool, n
     return machine, int(authorized)
 
 
-def _store_observations(conn, job_id, document_id, scope, findings, now):
+def _store_observations(conn, job_id, document_id, scope, findings, now, snapshot_hash):
     # Only a real, complete engine evaluation may attest to a pass.
     outcomes = dict.fromkeys(RULE_VERSIONS, "not_run")
     if isinstance(findings, EvaluatedFindings):
@@ -108,14 +108,58 @@ def _store_observations(conn, job_id, document_id, scope, findings, now):
         versions[finding.rule_code] = finding.rule_version
         outcomes[finding.rule_code] = "hit"
     conn.executemany(
-        """INSERT INTO rule_observations(job_id,document_id,rule_code,rule_version,site_scope,outcome,observed_at)
-           VALUES (?,?,?,?,?,?,?) ON CONFLICT(job_id,document_id,rule_code) DO UPDATE SET
+        """INSERT INTO rule_observations(
+           job_id,document_id,rule_code,rule_version,site_scope,outcome,observed_at,snapshot_hash)
+           VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(job_id,document_id,rule_code) DO UPDATE SET
            rule_version=excluded.rule_version,site_scope=excluded.site_scope,
-           outcome=excluded.outcome,observed_at=excluded.observed_at""",
-        [(job_id, document_id, code, versions[code], scope, result, now)
+           outcome=excluded.outcome,observed_at=excluded.observed_at,snapshot_hash=excluded.snapshot_hash
+           WHERE rule_version<>excluded.rule_version OR site_scope<>excluded.site_scope
+             OR outcome<>excluded.outcome OR snapshot_hash<>excluded.snapshot_hash""",
+        [(job_id, document_id, code, versions[code], scope, result, now, snapshot_hash)
          for code, result in outcomes.items()],
     )
     return outcomes
+
+
+def _withdraw_unsupported_closures(conn, job_id: int, document_id: int) -> None:
+    """Append at most one withdrawal per previously supported transition.
+
+    Scope is intentionally limited to the same job and document. Other rules
+    keep their own valid proof and prior jobs keep their own histories.
+    """
+    conn.execute(
+        """INSERT INTO finding_closure_events(
+               transition_id,event,reason,baseline_finding_id,rule_version,site_scope,
+               observed_at,snapshot_id,captured_at,snapshot_hash,snapshot_json,recorded_at)
+           SELECT t.id,'withdrawn',COALESCE(o.outcome,'missing') || ': proof no longer current',
+                  e.baseline_finding_id,e.rule_version,e.site_scope,e.observed_at,
+                  e.snapshot_id,e.captured_at,e.snapshot_hash,'',?
+           FROM finding_transitions t
+           JOIN finding_closure_events e ON e.id=(
+               SELECT MAX(e2.id) FROM finding_closure_events e2 WHERE e2.transition_id=t.id)
+           LEFT JOIN rule_observations o ON o.job_id=t.job_id AND o.document_id=t.document_id
+               AND o.rule_code=t.rule_code
+           WHERE t.job_id=? AND t.document_id=? AND t.kind='closed' AND e.event='observed_pass'
+             AND NOT EXISTS (SELECT 1 FROM supported_finding_closures c WHERE c.id=t.id)""",
+        (utc_now(), job_id, document_id),
+    )
+
+
+def _attest_closure(conn, old: dict, job_id: int, key: str, snapshot) -> int:
+    """Attach proof to the exact original case, even after a withdrawn retry."""
+    cursor = conn.execute(
+        """INSERT INTO finding_closure_events(
+               transition_id,event,reason,baseline_finding_id,rule_version,site_scope,
+               observed_at,snapshot_id,captured_at,snapshot_hash,snapshot_json,recorded_at)
+           SELECT t.id,'observed_pass','same rule, version, site and document',?,?,?,?,?,?,?,?,?
+           FROM finding_transitions t WHERE t.kind='closed' AND t.job_id=? AND t.document_id=?
+             AND t.baseline_job_id=? AND t.rule_code=? AND t.stable_key=?
+             AND NOT EXISTS (SELECT 1 FROM supported_finding_closures c WHERE c.id=t.id)""",
+        (old["id"], old["checked_version"], old["checked_site"], old["observed_at"],
+         snapshot["id"], snapshot["captured_at"], old["snapshot_hash"], snapshot["raw_json"], utc_now(),
+         job_id, old["document_id"], old["job_id"], old["rule_code"], key),
+    )
+    return cursor.rowcount
 
 
 class Repository:
@@ -174,7 +218,9 @@ class Repository:
                    WHERE raw_json<>excluded.raw_json OR source_snapshot_id IS NOT NULL""",
                 (job_id, document_id, now, snapshot_json),
             )
-            outcomes = _store_observations(conn, job_id, document_id, scope, findings, now)
+            outcomes = _store_observations(
+                conn, job_id, document_id, scope, findings, now, hashlib.sha256(snapshot_json.encode()).hexdigest(),
+            )
             prior_rows = [dict(row) for row in conn.execute(
                 f"""SELECT f.* FROM rule_findings f WHERE f.document_id=? AND f.job_id<=?
                     AND {EFFECTIVE_FINDING_SQL} AND {RECTIFIED_BY_LATER_SCAN}
@@ -283,7 +329,7 @@ class Repository:
                     """UPDATE rule_findings SET is_current=0, superseded_by=?, superseded_at=?
                        WHERE id=?""", (new_id, now, old["id"]),
                 )
-            self._reconcile(conn, job_id, document_id)
+            self._reconcile(conn, job_id, document_id, fresh_evaluation=isinstance(findings, EvaluatedFindings))
             refresh_job_counts(conn, job_id)
             return document_id
 
@@ -642,6 +688,17 @@ class Repository:
         if outcome not in {"insufficient", "collection_error", "not_applicable"}:
             raise ValueError("缺证记录不接受通过结论")
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT 1 FROM scan_jobs WHERE id=? AND deleted_at IS NULL", (job_id,)).fetchone():
+                return
+            # A retry may fail after this very job already reported a clean page;
+            # that earlier grant would otherwise hide the row from OPEN_PROBLEM_RULE.
+            conn.execute(
+                """UPDATE rule_observations SET outcome=?,observed_at=?,snapshot_hash=''
+                   WHERE job_id=? AND document_id=? AND outcome<>?""",
+                (outcome, utc_now(), job_id, document_id, outcome),
+            )
+            _withdraw_unsupported_closures(conn, job_id, document_id)
             conn.execute(
                 """INSERT INTO rule_observations(job_id,document_id,rule_code,rule_version,site_scope,outcome,observed_at)
                    SELECT ?,document_id,rule_code,rule_version,site_scope,?,? FROM rule_findings f
@@ -656,22 +713,24 @@ class Repository:
         return dict(row) if row else None
 
     def reconcile_rectifications(self, job_id: int, document_id: int) -> dict[str, int]:
-        """Idempotent replay; only newly inserted transitions count."""
+        """Audit a persisted result. Never issue new proof from a replay alone."""
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             return self._reconcile(conn, job_id, document_id)
 
     @staticmethod
-    def _reconcile(conn, job_id: int, document_id: int) -> dict[str, int]:
+    def _reconcile(conn, job_id: int, document_id: int, *, fresh_evaluation: bool = False) -> dict[str, int]:
         counts = {"closed": 0, "reconfirmed_after_dismissal": 0}
+        _withdraw_unsupported_closures(conn, job_id, document_id)
         snapshot = conn.execute(
-            """SELECT s.raw_json FROM document_snapshots s JOIN scan_jobs j ON j.id=s.job_id
+            """SELECT s.* FROM document_snapshots s JOIN scan_jobs j ON j.id=s.job_id
                WHERE s.job_id=? AND s.document_id=? AND j.deleted_at IS NULL
                AND s.source_snapshot_id IS NULL""", (job_id, document_id),
         ).fetchone()
         if not snapshot:
             return counts
         doc = json.loads(snapshot["raw_json"])
+        snapshot_hash = hashlib.sha256(snapshot["raw_json"].encode()).hexdigest()
         current = {_key(dict(r)): dict(r) for r in conn.execute(
             f"""SELECT f.* FROM rule_findings f WHERE f.job_id=? AND f.document_id=?
                 AND {EFFECTIVE_FINDING_SQL}""", (job_id, document_id),
@@ -679,7 +738,8 @@ class Repository:
         # Compare with the latest observation *before* this job, after filtering
         # deleted jobs and already closed cases. Never mutate old job findings.
         earlier = conn.execute(
-            f"""SELECT f.*,o.outcome,o.rule_version AS checked_version,o.site_scope AS checked_site
+            f"""SELECT f.*,o.outcome,o.rule_version AS checked_version,o.site_scope AS checked_site,
+                       o.observed_at,o.snapshot_hash
                 FROM rule_findings f JOIN rule_observations o
                   ON o.job_id=? AND o.document_id=f.document_id AND o.rule_code=f.rule_code
                 WHERE f.document_id=? AND f.job_id<? AND {EFFECTIVE_FINDING_SQL}
@@ -697,8 +757,10 @@ class Repository:
             if old["human_status"] == "human_dismissed" and new and old["outcome"] == "hit":
                 kind = "reconfirmed_after_dismissal"
             elif (
-                not new and old["outcome"] == "pass" and key == f"{document_id}:{code}"
+                fresh_evaluation and not new and old["outcome"] == "pass"
+                and key == f"{document_id}:{code}"
                 and old["rule_version"] == old["checked_version"]
+                and old["snapshot_hash"] == snapshot_hash
                 and old["site_scope"] and old["site_scope"] == old["checked_site"]
                 and old["human_status"] != "human_dismissed"
                 and old["machine_status"] not in {"auto_excluded", "insufficient_data", "collection_error"}
@@ -718,7 +780,10 @@ class Repository:
                     doc["source_site"], doc["district"], doc["title"], doc["url"], utc_now(),
                 ),
             )
-            counts[kind] += cursor.rowcount
+            if kind == "closed":
+                counts[kind] += _attest_closure(conn, old, job_id, key, snapshot)
+            else:
+                counts[kind] += cursor.rowcount
         return counts
 
     def incremental_decision(

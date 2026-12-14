@@ -1713,7 +1713,7 @@ class JobManager:
             document_id = self.repo.save_record(job_id, record, findings)
             with self.db.connect() as conn:
                 closed += conn.execute(
-                    "SELECT COUNT(*) FROM finding_transitions WHERE job_id=? AND document_id=? AND kind='closed'",
+                    "SELECT COUNT(*) FROM supported_finding_closures WHERE job_id=? AND document_id=?",
                     (job_id, document_id),
                 ).fetchone()[0]
             for related in record.related_links:
@@ -1729,7 +1729,7 @@ class JobManager:
             reconfirmed += len(findings)
         self.db.add_job_event(
             job_id, "vanished_recheck_done",
-            f"列表外文档复验完成：记销号 {closed} 条，复验后仍命中 {reconfirmed} 条",
+            f"列表外文档复验完成：明确通过 {closed} 条（待任务完整完成后生效），复验后仍命中 {reconfirmed} 条",
         )
 
     def _mark_exception_retest_success(self, job_id: int, finding_delta: int) -> None:

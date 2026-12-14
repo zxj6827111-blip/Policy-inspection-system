@@ -642,19 +642,26 @@ def _seed_rectifiable(db, repo, url: str):
 
 
 def _record_closed_transition(db, *, checking_job, source_job, document_id, finding, recorded_at):
+    from datetime import date
+    from app.db import utc_now
+    from app.rules import WorkdayCalendar, evaluate_record
+
+    repo = Repository(db)
+    original = repo.document(document_id)
+    record = PolicyRecord(
+        original["district"], original["title"], original["url"], header_detected=True,
+        source_id="测试", issuing_agency="测试局", page_document_number="沪测〔2024〕1号",
+        authored_date=date(2024, 1, 1), published_date=date(2024, 1, 2),
+        topic_category="测试", disclosure_attribute="主动公开",
+    )
+    repo.save_record(checking_job, record, evaluate_record(record, [], WorkdayCalendar()))
+    db.update_job(checking_job, status="completed", coverage_status="complete",
+                  completion_kind="incremental", finished_at=utc_now())
     with db.connect() as conn:
-        conn.execute(
-            """INSERT INTO finding_transitions(
-                job_id,baseline_job_id,document_id,stable_key,rule_code,category,severity,
-                kind,detail,before_value,after_value,source_site,district,title,document_url,recorded_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                checking_job, source_job, document_id, f"{document_id}:{finding.rule_code}",
-                finding.rule_code, finding.category, finding.severity, "closed",
-                finding.detail, "", "", "区级网站·普陀区", "普陀区", "已整改文件",
-                "https://example.test/rectified", recorded_at,
-            ),
-        )
+        row = conn.execute(
+            "SELECT * FROM effective_finding_closures WHERE job_id=?", (checking_job,)
+        ).fetchone()
+    assert row["baseline_job_id"] == source_job and row["rule_code"] == finding.rule_code
 
 
 def test_rectified_problem_leaves_global_ledger_but_keeps_its_job_history(tmp_path, monkeypatch):

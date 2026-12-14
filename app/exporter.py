@@ -25,7 +25,7 @@ from app.task_snapshot import UNKNOWN, finding_rows, snapshot_fields
 HEAD_FILL = PatternFill("solid", fgColor="1F4E78")
 ALERT_FILL = PatternFill("solid", fgColor="FCE4D6")
 LARGE_SHEET_ROW_THRESHOLD = 5_000
-EXPORT_CACHE_VERSION = 3
+EXPORT_CACHE_VERSION = 4
 
 _WORKDAY_CALENDAR = WorkdayCalendar(provider=is_workday)
 _FALLBACK_WORKDAY_CALENDAR = WorkdayCalendar()
@@ -251,8 +251,9 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
                WHERE job_id=? GROUP BY district,action ORDER BY district,action"""
         )
         closed_transitions = rows(
-            """SELECT * FROM finding_transitions WHERE job_id=? AND kind='closed'
-               ORDER BY document_id,id"""
+            """SELECT c.*,e.recorded_at AS effective_at
+               FROM effective_finding_closures c JOIN finding_closure_events e ON e.id=c.closure_event_id
+               WHERE c.job_id=? ORDER BY c.document_id,c.id"""
         )
 
         # Archive observations can identify a scan. M4 pair records are global:
@@ -553,7 +554,7 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
     # 就分不清是真整改还是本轮根本没重开详情。
     closure_rows = [
         (r["source_site"] or r["district"] or UNKNOWN, r["district"], r["title"], r["rule_code"], r["category"],
-         r["severity"], r["detail"], r["before_value"], r["baseline_job_id"], r["recorded_at"],
+         r["severity"], r["detail"], r["before_value"], r["baseline_job_id"], r["effective_at"],
          r["document_url"])
         for r in closed_transitions
     ]

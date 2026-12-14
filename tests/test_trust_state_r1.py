@@ -6,7 +6,7 @@ from datetime import date
 
 import pytest
 
-from app.db import Database
+from app.db import Database, utc_now
 from app.domain import Finding, PolicyListItem, PolicyRecord
 from app.findings_model import EFFECTIVE_FINDING_SQL, OPEN_PROBLEM_RULE, is_effective_finding
 from app.jobs import JobManager
@@ -27,6 +27,11 @@ def db(tmp_path):
 
 def job(db, base=None):
     return db.create_job(["测试区"], "incremental" if base else "full", {}, baseline_job_id=base)
+
+
+def finish(db, jid):
+    db.update_job(jid, status="completed", coverage_status="complete",
+                  completion_kind=db.get_job(jid)["mode"], finished_at=utc_now())
 
 
 def rows(db, sql="SELECT * FROM rule_findings", *params):
@@ -147,6 +152,7 @@ def test_full_then_full_exactly_one_close_and_return(db):
     for _ in range(2):
         b = job(db)
         put(db, b, doc(body="沪测〔2024〕1号"))
+        finish(db, b)
         assert Repository(db).reconcile_rectifications(b, did)["closed"] == 0
     assert len(rows(db, "SELECT * FROM finding_transitions")) == 1
     assert not ledger(db) and active(db)[0]["job_id"] == a
@@ -166,6 +172,7 @@ def test_deleted_job_is_not_latest_or_closer(db):
     assert ledger(db)[0]["job_id"] == a
     assert review(db, [2], "human_confirmed").skipped == 1
     put(db, c, doc(body="沪测〔2024〕1号"))
+    finish(db, c)
     assert ledger(db) == []
     db.update_job(c, status="completed")
     db.delete_job(c, "tester")
@@ -350,3 +357,185 @@ def test_separate_site_degrades_and_requires_its_own_recovery(db):
     assert report["verdicts"][0]["blocked_sites"] == ["站点甲"]
     review(db, ids, "human_confirmed")
     assert evaluate_rule_degradation(db, job_id=a)["restored"] == 1
+
+
+def effective_closures(db):
+    return rows(db, "SELECT * FROM effective_finding_closures ORDER BY document_id,rule_code")
+
+
+@pytest.mark.parametrize("base_mode", ["full", "incremental"])
+@pytest.mark.parametrize("retry_outcome", ["insufficient", "not_run", "collection_error", "not_applicable", "hit"])
+def test_pass_retry_retracts_only_this_object_and_can_close_again(db, base_mode, retry_outcome):
+    a = job(db)
+    did = put(db, a, doc())
+    other = put(db, a, doc("other"))
+    finish(db, a)
+    b = job(db, a if base_mode == "incremental" else None)
+    good = doc(body="沪测〔2024〕1号")
+    put(db, b, good)
+    put(db, b, doc("other", body="沪测〔2024〕1号"))
+    assert not effective_closures(db) and len(ledger(db)) == 2
+    finish(db, b)
+    assert len(effective_closures(db)) == 2 and not ledger(db)
+
+    # A fresh attempt supersedes a former pass. A failed attempt may not
+    # have a page to save, which is why note_unavailable is also exercised.
+    if retry_outcome == "insufficient":
+        put(db, b, doc(body=""))
+    elif retry_outcome == "not_run":
+        Repository(db).save_record(b, good, [])
+    elif retry_outcome == "hit":
+        put(db, b, doc())
+    else:
+        Repository(db).note_unavailable(b, did, retry_outcome)
+    assert [r["document_id"] for r in effective_closures(db)] == [other]
+    assert [(r["document_id"], r["job_id"]) for r in ledger(db)] == [
+        (did, b if retry_outcome == "hit" else a),
+    ]
+    assert Repository(db).reconcile_rectifications(b, did)["closed"] == 0
+    assert len(rows(db, "SELECT * FROM finding_closure_events WHERE event='withdrawn'")) == 1
+    assert len(rows(db, "SELECT * FROM finding_transitions WHERE kind='closed'")) == 2
+    put(db, b, doc())
+    assert [r["job_id"] for r in ledger(db)] == [b]
+    for _ in range(2):
+        put(db, b, good)
+    assert len(effective_closures(db)) == 2 and not ledger(db)
+    assert len(rows(db, "SELECT * FROM finding_transitions WHERE kind='closed'")) == 2
+    assert [r["event"] for r in rows(db, """
+        SELECT e.event FROM finding_closure_events e
+        JOIN finding_transitions t ON t.id=e.transition_id WHERE t.document_id=? ORDER BY e.id""", did)
+    ] == ["observed_pass", "withdrawn", "observed_pass"]
+
+
+@pytest.mark.parametrize("override", [
+    {"status": "pending"}, {"status": "running"}, {"status": "failed"}, {"status": "partial"},
+    {"status": "stopped"}, {"coverage_status": "partial"}, {"finished_at": None},
+    {"finished_at": "not-a-date"}, {"completion_kind": "full"}, {"completion_kind": ""},
+])
+def test_closure_requires_complete_job_and_positive_proof(db, override):
+    a = job(db)
+    put(db, a, doc())
+    finish(db, a)
+    b = job(db, a)
+    put(db, b, doc(body="沪测〔2024〕1号"))
+    finish(db, b)
+    assert not ledger(db)
+    db.update_job(b, **override)
+    assert [row["job_id"] for row in ledger(db)] == [a]
+    assert not effective_closures(db)
+    finish(db, b)
+    assert len(effective_closures(db)) == 1
+    db.delete_job(b, "tester")
+    assert not effective_closures(db)
+    assert [row["job_id"] for row in ledger(db)] == [a]
+
+
+@pytest.mark.parametrize("damage", [
+    "UPDATE document_snapshots SET raw_json='{}' WHERE job_id=?",
+    "UPDATE document_snapshots SET source_snapshot_id=1 WHERE job_id=?",
+    "UPDATE document_snapshots SET captured_at='1999-10-01' WHERE job_id=?",
+    "UPDATE rule_observations SET observed_at='1999-10-01' WHERE job_id=?",
+    "UPDATE rule_observations SET rule_version='stale' WHERE job_id=?",
+    "UPDATE rule_observations SET site_scope='stale' WHERE job_id=?",
+    "UPDATE rule_observations SET snapshot_hash='stale' WHERE job_id=?",
+    "DELETE FROM rule_observations WHERE job_id=?",
+])
+def test_stale_or_unbound_proof_cannot_close(db, damage):
+    a = job(db)
+    did = put(db, a, doc())
+    finish(db, a)
+    b = job(db)
+    put(db, b, doc(body="沪测〔2024〕1号"))
+    finish(db, b)
+    assert len(effective_closures(db)) == 1
+    with db.connect() as conn:
+        conn.execute(damage, (b,))
+    assert not effective_closures(db)
+    assert [r["job_id"] for r in ledger(db)] == [a]
+    assert Repository(db).reconcile_rectifications(b, did)["closed"] == 0
+    assert not effective_closures(db)
+
+
+def test_only_one_proven_complete_closure_per_incident(db):
+    a, b, c = job(db), job(db), job(db)
+    put(db, a, doc())
+    finish(db, a)
+    for checking in (b, c):
+        put(db, checking, doc(body="沪测〔2024〕1号"))
+    assert not effective_closures(db)
+    finish(db, b)
+    finish(db, c)
+    assert [r["job_id"] for r in effective_closures(db)] == [b]
+    put(db, b, doc(body=""))
+    assert [r["job_id"] for r in effective_closures(db)] == [c]
+    assert not ledger(db)
+    put(db, c, doc(body=""))
+    assert not effective_closures(db)
+    assert [r["job_id"] for r in ledger(db)] == [a]
+
+
+def test_unproven_legacy_label_remains_history_not_a_closure(db):
+    a, b = job(db), job(db)
+    did = put(db, a, doc())
+    finish(db, a)
+    finish(db, b)
+    with db.connect() as conn:
+        conn.execute(
+            """INSERT INTO finding_transitions(
+               job_id, baseline_job_id, document_id, stable_key, rule_code, kind, recorded_at
+               ) VALUES(?,?,?,?,?,'closed',?)""",
+            (b, a, did, f"{did}:DOC-001", "DOC-001", utc_now()),
+        )
+    db.initialize()
+    assert not effective_closures(db)
+    assert [r["job_id"] for r in ledger(db)] == [a]
+    assert len(rows(db, "SELECT * FROM finding_transitions")) == 1
+    assert rows(db, "SELECT * FROM finding_closure_events") == []
+
+
+def test_export_tracks_retry_and_completion_without_rewriting_history(db, monkeypatch, tmp_path):
+    from openpyxl import load_workbook
+    from app.exporter import export_job
+
+    monkeypatch.setattr("app.exporter.EXPORT_DIR", tmp_path)
+    a, b = job(db), job(db)
+    put(db, a, doc())
+    finish(db, a)
+    good = doc(body="沪测〔2024〕1号")
+    put(db, b, good)
+
+    def exported():
+        book = load_workbook(export_job(db, b), read_only=True)
+        try:
+            return [r[3] for r in list(book["本期整改销号"].values)[1:] if r[3]]
+        finally:
+            book.close()
+
+    assert exported() == []
+    finish(db, b)
+    assert exported() == ["DOC-001"]
+    put(db, b, doc(body=""))
+    assert exported() == []
+    put(db, b, doc())
+    assert exported() == []
+    put(db, b, good)
+    assert exported() == ["DOC-001"]
+    assert len(rows(db, "SELECT * FROM finding_transitions")) == 1
+
+
+def test_same_document_another_rule_still_passes_when_body_disappears(db):
+    a, b = job(db), job(db)
+    record = doc()
+    record.authored_date, record.published_date = date(2024, 1, 1), date(2024, 3, 1)
+    put(db, a, record)
+    finish(db, a)
+    record.published_date = date(2024, 1, 2)
+    record.body_text = "沪测〔2024〕1号"
+    put(db, b, record)
+    finish(db, b)
+    assert {r["rule_code"] for r in effective_closures(db)} == {"DATE-001", "DOC-001"}
+    record.body_text = ""
+    put(db, b, record)
+    assert [r["rule_code"] for r in effective_closures(db)] == ["DATE-001"]
+    assert [r["rule_code"] for r in ledger(db)] == ["DOC-001"]
+    assert len(rows(db, "SELECT * FROM finding_transitions")) == 2

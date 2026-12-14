@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.signed_rectification import UNSIGNED_SPECIALIST_SQL
+
 
 def effective_finding_sql(alias: str = "f") -> str:
     """Internal SQL aliases only. NULL is a legacy default, never coerce zero to one."""
@@ -46,11 +48,10 @@ LATEST_PER_DOCUMENT_RULE = f"""
 
 RECTIFIED_BY_LATER_SCAN = f"""
     NOT EXISTS (
-        SELECT 1 FROM finding_transitions t JOIN scan_jobs tj ON tj.id=t.job_id
+        SELECT 1 FROM effective_finding_closures t
         WHERE t.document_id=f.document_id AND t.rule_code=f.rule_code
-          AND t.stable_key={finding_key_sql('f')} AND tj.deleted_at IS NULL
-          AND t.kind='closed' AND t.job_id>f.job_id
-    )
+          AND t.stable_key={finding_key_sql('f')} AND t.job_id>f.job_id
+    ) AND {UNSIGNED_SPECIALIST_SQL}
 """
 
 OPEN_PROBLEM_RULE = f"{LATEST_PER_DOCUMENT_RULE} AND {RECTIFIED_BY_LATER_SCAN}"
