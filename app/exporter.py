@@ -600,7 +600,8 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
             workbook, "关联待核",
             ["文件标题", "类型", "原页区域", "链接文字", "待核目标", "待核原因", "是否客户正式问题", "原页链接"],
             [(text_cell(documents[row["document_id"]]["title"]), row["link_kind"], row["source_area"],
-              text_cell(row["link_text"]), text_cell(row["original_url"]), text_cell(row["error_type"] or "尚未核实"),
+              text_cell(row["link_text"]), text_cell(row["original_url"]),
+              "已声明但未呈现，未访问" if row["error_type"] == "not_rendered" else text_cell(row["error_type"] or "尚未核实"),
               "否", documents[row["document_id"]]["url"]) for row in link_reviews],
         )
 

@@ -296,3 +296,48 @@ def test_unverified_publication_blocks_date_only(tmp_path):
     assert findings.outcomes["META-001"] == "insufficient"
     assert findings.outcomes["DATE-001"] == findings.outcomes["DATE-002"] == "insufficient"
     assert [finding.rule_code for finding in findings] == ["DOC-001"]
+
+
+async def test_unrendered_declarations_are_not_hidden_controls_or_confirmed_issues(tmp_path, monkeypatch):
+    db = Database(tmp_path / "declared.db")
+    db.initialize()
+    monkeypatch.setattr(main, "db", db)
+    monkeypatch.setattr(exporter, "EXPORT_DIR", tmp_path)
+    monkeypatch.setattr(exporter, "ensure_directories", lambda: None)
+    manager = JobManager(db)
+    job = db.create_job([HA.label], "full", {})
+    page = "https://www.huaian.gov.cn/doc.html"
+    declared = RelatedLink("政策解读", "https://www.huaian.gov.cn/jd.html", "详情页侧栏", "解读",
+                           page, interaction_type="declared", visible=False)
+    hidden = RelatedLink("政策解读", "https://www.huaian.gov.cn/hidden.html", "详情页侧栏", "隐藏",
+                         page, interaction_type="click", visible=False)
+    record = PolicyRecord(HA.district, "通知", page, source_site=HA.label, source_id="索引",
+                          issuing_agency="市政府", page_document_number=NUMBER, published_date=DAY,
+                          body_text="正文", header_detected=True, related_links=[declared, hidden])
+    doc_id = manager.repo.save_record(job, record, [])
+    item = PolicyListItem(HA.district, 1, 0, "通知", page, source_key=HA.key, source_site=HA.label)
+    manager._record_item_result(job, item, DetailInspection(record, True), detail_status="checked_complete",
+                                document_id=doc_id)
+    db.update_job(job, status="completed", coverage_status="complete", examined_count=1, estimated_total=1)
+
+    def save(link, **override):
+        data = dict(kind=link.kind, url=link.url, source_area=link.source_area, link_text=link.link_text,
+                    source_page_url=page, result="review_required", review_status="manual_review",
+                    interaction_type="declared", visible=False, error_type="not_rendered")
+        manager.repo.save_link_check(job, doc_id, {**data, **override})
+
+    save(hidden)
+    save(declared, link_text="旧标签")
+    save(declared, error_type="unverified_target")
+    assert (await main.get_job(job))["link_review_count"] == 0
+    save(declared, interaction_type="click")
+    assert (await main.get_job(job))["link_review_count"] == 0
+    save(declared)
+    api = await main.get_job(job)
+    assert api["detail_review_count"] == api["formal_finding_count"] == 0
+    assert api["link_review_count"] == 1 and api["detail_coverage_status"] == "review_required"
+    book = load_workbook(exporter.export_job(db, job))
+    assert book["关联待核"].max_row == 2 and book["外链问题"].max_row == 1
+    assert book["关联待核"]["F2"].value == "已声明但未呈现，未访问"
+    assert book["问题汇总"]["B2"].value == "暂无正式问题，仍有待核"
+    assert book["问题汇总"]["C2"].value == 0

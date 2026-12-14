@@ -48,13 +48,15 @@ def snapshot_fields(raw: str | None, *, body: bool = False) -> dict:
 
 
 def regional_link_reviews(conn: sqlite3.Connection, job_id: int) -> list[dict]:
-    """Only visible, unresolved links that still belong to this job's current regional snapshot."""
+    """Match visible or explicitly declared-but-unrendered links to the current regional snapshot."""
     results = []
     rows = conn.execute(
         """SELECT lc.*, ds.raw_json FROM link_checks lc
            JOIN document_snapshots ds USING (job_id, document_id)
-           WHERE lc.job_id=? AND lc.visible=1
-             AND (lc.result='review_required' OR lc.review_status='manual_review')
+           WHERE lc.job_id=?
+             AND ((lc.visible=1 AND (lc.result='review_required' OR lc.review_status='manual_review'))
+               OR (lc.visible=0 AND lc.interaction_type='declared' AND lc.error_type='not_rendered'
+                   AND lc.result='review_required' AND lc.review_status='manual_review'))
              AND lc.document_id IN (
                 SELECT document_id FROM scan_item_results WHERE job_id=? AND document_id IS NOT NULL
                 AND (target_key GLOB 'huaian_*' OR target_key GLOB 'suqian_*')
@@ -71,11 +73,16 @@ def regional_link_reviews(conn: sqlite3.Connection, job_id: int) -> list[dict]:
                 doc = {}
             related = doc.get("related_links") if isinstance(doc, dict) else None
             identities = {
-                tuple(str(link.get(key, "")) for key in ("kind", "url", "source_area", "source_page_url", "link_text"))
+                (link.get("visible", True),) + tuple(str(link.get(key, "")) for key in (
+                    "kind", "url", "source_area", "source_page_url", "link_text"
+                ))
                 for link in (related if isinstance(related, list) else [])
-                if isinstance(link, dict) and link.get("visible", True)
+                if isinstance(link, dict) and (
+                    link.get("visible", True) is True
+                    or (link.get("visible") is False and link.get("interaction_type") == "declared")
+                )
             }
-        if (row["link_kind"], row["original_url"], row["source_area"],
+        if (row["visible"], row["link_kind"], row["original_url"], row["source_area"],
                 row["source_page_url"], row["link_text"]) in identities:
             results.append({k: row[k] for k in row.keys() if k != "raw_json"})
     return results
