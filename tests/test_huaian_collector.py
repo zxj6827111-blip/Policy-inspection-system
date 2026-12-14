@@ -436,3 +436,22 @@ async def test_huaian_interpretation_with_grid_is_not_missing_original_number():
     assert "政策解读" in detail.review_reason
     original = await collector._parse_huaian_detail(page, "关于开展政策解读工作的通知")
     assert original.header_detected and "文号" in original.missing_fields
+
+
+@pytest.mark.parametrize("value,expected", [
+    (1704124800, date(2024, 1, 2)), ("1704124799999", date(2024, 1, 1)),
+    ("1704124800000", date(2024, 1, 2)), ("2024-01-01T16:00:00Z", date(2024, 1, 2)),
+    ("2024-01-02T00:00:00+08:00", date(2024, 1, 2)), ("2024-01-01 16:00", date(2024, 1, 1)),
+    ("2024-01-01T25:00:00Z", None), ("2024-02-30", None), ("20240101", None), ("17041248000", None),
+])
+def test_huaian_public_list_timestamp_is_local_civil_day(value, expected):
+    assert parse_huaian_date(value) == expected
+
+
+@pytest.mark.asyncio
+async def test_huaian_conflicting_visible_headers_need_review():
+    from app.domain import ItemReviewRequired
+    page = HuaianDetailPage(table_rows=[table_row("文号", "甲〔2024〕1号", "文号", "乙〔2025〕2号")], wz3="正文")
+    collector = HuaianCollector(None, None, SCAN_TARGETS["huaian_government"])
+    with pytest.raises(ItemReviewRequired, match="冲突"):
+        await collector._parse_huaian_detail(page, "测试")

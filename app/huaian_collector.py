@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from math import ceil
 from urllib import robotparser
 from urllib.parse import urljoin, urlparse
 
 from playwright.async_api import Browser, Page
 
-from app.collector import BrowserCollector, comparable_title, is_attachment_url, parse_iso_date
+from app.collector import BrowserCollector, comparable_title, is_attachment_url
 from app.config import ScanTarget
 from app.domain import DetailInspection, ItemReviewRequired, PolicyListItem, PolicyRecord, RelatedLink, SafetyPause
 from app.rules import extract_authored_date, extract_declared_document_numbers
@@ -53,10 +53,20 @@ def _trusted_detail_url(url: str) -> bool:
             and parsed.password is None and is_huaian_trusted_host(parsed.netloc))
 
 
-def parse_huaian_date(value: str) -> date | None:
-    if not value:
+def parse_huaian_date(value: str | int | None) -> date | None:
+    """Public list uses Unix seconds or milliseconds; display dates use local civil time."""
+    local = timezone(timedelta(hours=8))
+    raw = str(value or "").strip()
+    try:
+        if re.fullmatch(r"[0-9]{10}(?:[0-9]{3})?", raw):
+            # Truncate milliseconds without float rounding across midnight.
+            return datetime.fromtimestamp(int(raw[:10]), tz=local).date()
+        if not re.match(r"^\d{4}-\d\d-\d\d(?:[ T]|$)", raw):
+            return None
+        moment = datetime.fromisoformat(raw)
+        return moment.astimezone(local).date() if moment.tzinfo else moment.date()
+    except (ValueError, OverflowError, OSError):
         return None
-    return parse_iso_date(str(value).strip()[:10])
 
 
 def normalize_label(value: str) -> str:
@@ -75,17 +85,24 @@ def clean_field(value: str | None) -> str:
 async def extract_huaian_table_values(page: Page) -> dict[str, str]:
     """淮安详情页元数据表按行读取标签/值，跳过隐藏行。
 
-    兼容两套表格：
+    兼容三套元数据模板：
     - 主站/子域: table.wk1（标签/值单元格相邻配对）
     - 县区站: table.xxgk_table（tdlab 标签 + 后续 td 值，标签含全角空格）
+    - 官网移动版 /xxgk/m/: .meta-data dd（label + .display-block）
     """
     rows = page.locator("table.wk1 tr, table.xxgk_table tr")
     if not await rows.count():
-        return {}
+        rows = page.locator(".meta-data dd")
+        if not await rows.count():
+            return {}
     pairs = await rows.evaluate_all(
         """trs => trs.map(tr => {
             const style = window.getComputedStyle(tr);
             if (style.display === 'none' || style.visibility === 'hidden' || !tr.getClientRects().length) return null;
+            if (tr.tagName === 'DD') {
+                return [{label: tr.querySelector('label')?.innerText,
+                         value: tr.querySelector('.display-block')?.innerText}];
+            }
             const cells = Array.from(tr.querySelectorAll('td'));
             const out = [];
             for (let i = 0; i < cells.length; i++) {
@@ -111,6 +128,8 @@ async def extract_huaian_table_values(page: Page) -> dict[str, str]:
             value = clean_field(pair.get("value"))
             if label not in values:
                 values[label] = value
+            elif label in HUAIAN_METADATA_LABELS and comparable_title(values[label]) != comparable_title(value):
+                raise ItemReviewRequired(f"淮安可见表头“{label}”的取值冲突", "detail_metadata")
     return values
 
 
@@ -235,7 +254,7 @@ class HuaianCollector(BrowserCollector):
                 raise SafetyPause(
                     "淮安市官网列表接口数据结构发生变化（JSON 解析失败），采集器需要更新"
                 ) from exc
-            value = payload.get("value")
+            value = payload.get("value") if isinstance(payload, dict) else None
             if not isinstance(value, dict):
                 raise SafetyPause("淮安市官网列表接口数据结构发生变化，采集器需要更新")
             raw_total, records = value.get("total"), value.get("list")
@@ -348,7 +367,7 @@ class HuaianCollector(BrowserCollector):
 
     def _detail_link_scopes(self) -> dict[str, str]:
         return {
-            "详情页正文": ".wz3, .nr-zw, .nr-wz3, .list-rr > .nr",
+            "详情页正文": ".wz3, .nr-zw, .nr-wz3, .list-rr > .nr, #artical.artical",
             "详情页侧栏": "#podecipDiv, #wh.wh",
         }
 
@@ -416,7 +435,7 @@ class HuaianCollector(BrowserCollector):
         body_text = ""
         nonlinks = ""
         has_image = False
-        for selector in (".wz3", ".nr-zw", ".nr-wz3", ".list-rr > .nr"):
+        for selector in (".wz3", ".nr-zw", ".nr-wz3", ".list-rr > .nr", "#artical.artical"):
             container = page.locator(selector)
             if await container.count():
                 # Never use the whole page as document text. A PDF filename is

@@ -165,3 +165,22 @@ async def test_huaian_bureau_original_and_interpretation_county_attachment_only(
     await page.set_content(NAV + "<div class='wz3'>您访问的页面不存在</div>")
     with pytest.raises(ItemReviewRequired, match="错误页"):
         await collector._parse_huaian_detail(page, "某文件")
+
+
+@pytest.mark.asyncio
+async def test_huaian_mobile_disclosure_template_does_not_use_nav_or_hidden_rows(page, collector):
+    await page.goto(NOTICE.replace("/art/", "/xxgk/m/"))
+    await page.set_content(NAV + f"""
+        <div class="meta-data"><dl>
+          <dd><label>索 引 号</label><div class="display-block">014289810/2026-00028</div></dd>
+          <dd><label>发布机构</label><div class="display-block">淮安市人民政府办公室</div></dd>
+          <dd><label>文　号</label><div class="display-block">淮政办发〔2026〕10号</div></dd>
+          <dd><label>公开日期</label><div class="display-block">2026-07-28</div></dd>
+          <dd style="display:none"><label>文号</label><div class="display-block">旧值</div></dd>
+        </dl></div>
+        <div id="artical" class="artical">正文<a href="{DOC}">附件.doc</a></div>""" + RELATED)
+    detail = await collector._parse_huaian_detail(page, "市政府办通知")
+    assert detail.header_detected and not detail.review_reason and not detail.missing_fields
+    assert detail.record.page_document_number == "淮政办发〔2026〕10号"
+    assert detail.record.published_date == date(2026, 7, 28)
+    assert [a.url for a in detail.record.related_links] == [DOC, TEXT, GRAPHIC]
