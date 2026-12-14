@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -100,7 +99,7 @@ def _machine_policy(conn, code: str, version: str, machine: str, manual: bool, n
 
 def _store_observations(conn, job_id, document_id, scope, findings, now, snapshot_hash):
     # Only a real, complete engine evaluation may attest to a pass.
-    outcomes = dict.fromkeys(RULE_VERSIONS, "not_run")
+    outcomes = dict.fromkeys((code for code in RULE_VERSIONS if not code.startswith("JS-")), "not_run")
     if isinstance(findings, EvaluatedFindings):
         outcomes.update(findings.outcomes)
     versions = dict(RULE_VERSIONS)
@@ -167,7 +166,7 @@ class Repository:
         self.db = db
 
     def save_record(self, job_id: int, record: PolicyRecord, findings: list[Finding]) -> int:
-        raw = asdict(record)
+        raw = record.snapshot_payload()
         raw["published_date"] = record.published_date.isoformat() if record.published_date else None
         raw["authored_date"] = record.authored_date.isoformat() if record.authored_date else None
         content_hash = _hash(raw)

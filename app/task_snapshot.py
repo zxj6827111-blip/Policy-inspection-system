@@ -244,7 +244,9 @@ def regional_policy_checks(conn: sqlite3.Connection, job_id: int) -> list[dict]:
                   ds.raw_json, l.checks_json, l.snapshot_hash, l.checks_hash, l.site_scope
            FROM scan_item_results i JOIN scan_jobs j ON j.id=i.job_id AND j.deleted_at IS NULL
            LEFT JOIN document_snapshots ds ON ds.job_id=i.job_id AND ds.document_id=i.document_id
+           LEFT JOIN rule_observations o ON o.job_id=i.job_id AND o.document_id=i.document_id AND o.rule_code='META-001'
            LEFT JOIN regional_policy_ledger l ON l.job_id=i.job_id AND l.document_id=i.document_id
+                AND o.snapshot_hash=l.snapshot_hash AND o.site_scope=l.site_scope
            WHERE i.job_id=? AND (i.target_key GLOB 'huaian_*' OR i.target_key GLOB 'suqian_*')
            ORDER BY i.target_key,i.page_number,i.item_index""", (job_id,),
     )
@@ -258,7 +260,8 @@ def regional_policy_checks(conn: sqlite3.Connection, job_id: int) -> list[dict]:
         if "/zcwjk/unresolved/" in (meta["url"] or ""):
             meta["url"] = ""
         payload = item["checks_json"] or ""
-        if (document.get("snapshot_status") == "available" and digest == item["snapshot_hash"]
+        if (item["detail_status"] != "exception" and document.get("snapshot_status") == "available"
+                and digest == item["snapshot_hash"]
                 and document["source_site"] == item["site_scope"] == item["source_label"]
                 and hashlib.sha256(payload.encode()).hexdigest() == item["checks_hash"]):
             try:

@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import asdict
 from datetime import date, timedelta
 from typing import Any, Callable
 
@@ -74,7 +73,8 @@ def extract_document_numbers(text: str) -> list[str]:
 # 排除正文引用时须保留未归一化的前后文。“根据苏政发〔…〕”中的“根据”
 # 也会被代字正则吃掉；先清洗前缀再识别，将误当独立发文字号。
 _REFERENCE_PREFIX = re.compile(
-    r"^(?:另见|参见|详见|见|根据|按照|依据|依照|遵照|转发|现转发|贯彻|落实|引用|收悉|关于转发|附件|原文|所引)"
+    r"^(?:请|曾|历史|过去|原来|原先|参考|参照|执行|沿用|适用|废止|失效|本件引用|关联文件|抄送|原依据|原文件|依据文件"
+    r"|另见|参见|详见|见|根据|按照|依据|依照|遵照|转发|现转发|贯彻|落实|引用|收悉|关于转发|附件|原文|所引)"
 )
 _REFERENCE_LEAD = re.compile(
     r"(?:根据|依据|按照|遵照|依照|贯彻|落实|转发|引用|参见|详见|附件|收悉|文件精神)[:：（(，,]*$"
@@ -479,9 +479,10 @@ class EvaluatedFindings(list[Finding]):
 
     def __init__(self, record: PolicyRecord) -> None:
         super().__init__()
-        payload = json.dumps(asdict(record), ensure_ascii=False, sort_keys=True, default=str)
+        payload = json.dumps(record.snapshot_payload(), ensure_ascii=False, sort_keys=True, default=str)
         self.input_hash = hashlib.sha256(payload.encode()).hexdigest()
-        self.outcomes = dict.fromkeys(RULE_VERSIONS, "not_run")
+        local = js.regional(record)
+        self.outcomes = dict.fromkeys((code for code in RULE_VERSIONS if local or not code.startswith("JS-")), "not_run")
         self.regional_checks: list[dict] = []
 
 
@@ -711,8 +712,8 @@ def evaluate_record(
     if local:
         labels = {"META-001": "表头", "DOC-001": "正文声明与网页文号", "DOC-002": "文号年份与成文年",
                   "DATE-001": "公开间隔", "DATE-002": "公开与成文顺序"}
-        checks = [f"{label}：{ {'pass':'一致或范围内','hit':'命中'}.get(outcomes[code],'未判定') }"
-                  for code, label in labels.items()]
+        status = {"pass": "一致或范围内", "hit": "命中"}
+        checks = [f"{label}：{status.get(outcomes[code], '未判定')}" for code, label in labels.items()]
         findings.regional_checks.insert(0, dict(
             rule_code="JS-COVERAGE", label="基础字段核查", status="分项记录",
             evidence="；".join(checks) + f"。文号：{record.page_document_number or '未取得'}；"
