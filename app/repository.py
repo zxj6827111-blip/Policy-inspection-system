@@ -890,9 +890,9 @@ class Repository:
                 (message, now, exception_id),
             )
 
-    def save_link_check(self, job_id: int, document_id: int, result: dict[str, Any]) -> None:
+    def save_link_check(self, job_id: int, document_id: int, result: dict[str, Any], *, receipt=None) -> None:
         with self.db.connect() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 """INSERT INTO link_checks(job_id,document_id,link_kind,original_url,final_url,status_code,result,
                 error_type,page_title,checked_at,redirect_chain_json,source_area,link_text,source_page_url,
                 interaction_type,visible,review_status,evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -900,7 +900,7 @@ class Repository:
                 final_url=excluded.final_url,status_code=excluded.status_code,result=excluded.result,
                 error_type=excluded.error_type,page_title=excluded.page_title,checked_at=excluded.checked_at,
                 redirect_chain_json=excluded.redirect_chain_json,interaction_type=excluded.interaction_type,
-                visible=excluded.visible,review_status=excluded.review_status,evidence=excluded.evidence""",
+                visible=excluded.visible,review_status=excluded.review_status,evidence=excluded.evidence RETURNING id""",
                 (job_id, document_id, result["kind"], result["url"], result.get("final_url", ""),
                  result.get("status_code"), result["result"], result.get("error_type", ""),
                  result.get("page_title", ""), utc_now(),
@@ -909,7 +909,10 @@ class Repository:
                  result.get("interaction_type", ""), int(bool(result.get("visible", True))),
                  result.get("review_status", "confirmed"), result.get("evidence", "")),
             )
-
+            link_id = cursor.fetchone()[0]
+            if receipt is not None:
+                from app.regional_coverage import save_receipt
+                save_receipt(conn, job_id, document_id, link_id, *receipt)
 
     # ---- generation / inventory helpers (snapshot continuous scan) ----
 

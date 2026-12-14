@@ -21,6 +21,7 @@ from app.config import EXPORT_DIR, SCAN_TARGETS, ensure_directories, resolve_tar
 from app.db import Database
 from app.rules import DOC_NUMBER_RE, WorkdayCalendar, normalize_document_number
 from app.findings_model import EFFECTIVE_FINDING_SQL, is_customer_formal_problem
+from app import regional_coverage as coverage
 from app.regional_targets import regional_checks, regional_targets
 from app.task_snapshot import (
     UNKNOWN, finding_rows, regional_link_reviews, regional_policy_checks, snapshot_fields,
@@ -157,12 +158,18 @@ def _write_sheet(workbook: Workbook, name: str, headers: list[str], rows: list[t
             for cell in row:
                 if (isinstance(cell.value, str) and cell.value.startswith(("http://", "https://"))
                         and "未映射（库存编号：" not in cell.value
-                        and (name not in {"关联待核", "关联核查", "专项核验"} or cell.column == len(headers))):
+                        and (name not in {"关联待核", "关联核查", "专项核验"}
+                             or headers[cell.column-1] == "原页链接"
+                             or (name != "关联核查" and cell.column == len(headers)))):
                     cell.hyperlink = cell.value
                     cell.style = "Hyperlink"
                 if alert_sheet:
                     cell.fill = ALERT_FILL
     _format_sheet(sheet, lightweight=lightweight)
+    if name in {"核查范围", "问题汇总"} and any("本轮选样" in str(row[4]) for row in rows):
+        sheet.column_dimensions["E"].width = 74
+        for i, row in enumerate(rows, 2):
+            sheet.row_dimensions[i].height = max(70, min(330, 20 * (len(str(row[4])) // 31 + 1)))
 
 
 def _export_cache_paths(job_id: int, *, formal_only: bool = False) -> tuple[Path, Path]:
@@ -286,8 +293,10 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
                AND result IN ('broken','error') ORDER BY document_id,id"""
         )
         link_reviews = regional_link_reviews(conn, job_id)
-        policy_checks = regional_policy_checks(conn, job_id) if not formal_only else []
+        policy_checks = regional_policy_checks(conn, job_id)
         targets = regional_targets(conn, job_id)
+        selected = coverage.selections(conn, job_id)
+        summary = coverage.summaries(selected, policy_checks, targets)
         checks = regional_checks(conn, job_id)
         pending_by_doc = Counter(link["document_id"] for link in link_reviews)
         for link in links:
@@ -386,7 +395,7 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
             entry["doc_title"], entry["title"] = entry["title"], title
 
         signature = _export_input_signature(
-            job, scope=[{'formal_only': formal_only}], policy_checks=policy_checks, targets=targets,
+            job, scope=[{'formal_only': formal_only}], selection=selected, policy_checks=policy_checks, targets=targets,
             findings=findings, documents=documents.values(), items=item_results, scoped_ledger=checks,
             actions=action_rows, regional_dates=regional_dates, links=links, link_reviews=link_reviews, transitions=closed_transitions, events=events,
             archive=archive_rows_raw, duplicates=duplicate_rows_raw, reconciliation=recon_rows_raw,
@@ -426,6 +435,9 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
             label = value
         if label not in sources:
             sources.append(label)
+    for source in summary:
+        if source not in sources:
+            sources.append(source)
     owner_by_revision = {}
     for item in item_results:
         doc_id = item["effective_document_id"]
@@ -522,7 +534,8 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
             counts = local_coverage[source]
             source_processed = counts["checked"]
             source_skipped = max(source_examined - source_processed, 0)
-            label = f"列表{coverage_label}；详情待核 {counts['review']} 条"
+            details = summary.get(source, {})
+            label = f"列表{coverage_label}；详情待核 {counts['review']} 条；" + details.get("summary","选样台账不可还原，未推定全项通过")
             if pending_by_source[source]:
                 label += f"；关联链接待核 {pending_by_source[source]} 项"
             if pending_findings[source]:
@@ -531,7 +544,7 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
                 label += f"；取得关联响应 {response_only[source]} 项（不代表全文核实）"
             if scoped_pending[source]:
                 label += f"；附件/PDF/OCR 记录待核 {scoped_pending[source]} 项"
-            if (counts["review"] or pending_by_source[source] or pending_findings[source]
+            if (details.get("pending", True) or counts["review"] or pending_by_source[source] or pending_findings[source]
                     or response_only[source] or scoped_pending[source]
                     or source_remaining or coverage_label != "完整") and (
                 source_categories == [("无已发现问题", 0)]
@@ -590,13 +603,21 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
              for r in policy_checks],
         )
 
+        if selected:
+            _write_sheet(
+                workbook, "选样对账",
+                ["来源","页码","序位","原题","归档状态","原因","目录摘要","快照摘要","选样时间","原页链接"],
+                [(s["source_label"],s["page_number"],s["item_index"],s["title"],coverage.status(s),s["reason"],
+                  s["list_digest"],s["snapshot_hash"],s["selected_at"],
+                  "" if "/zcwjk/unresolved/" in s["url"] else s["url"]) for s in selected],
+            )
         _write_sheet(
             workbook, "关联核查",
             ["任务ID", "文件ID", "快照ID", "文件标题", "类型", "响应核查", "目标地址（仅文本）", "证据", "仍需核实",
-             "检查时间", "快照SHA256", "原页链接"],
+             "检查时间", "快照SHA256", "原页链接","内容核对","内容SHA256","控件序位"],
             [(job_id, r["document_id"], r["snapshot_id"], r["title"], r["label"], r["status"],
-              r["target_url"], r["evidence"], r["advice"], r["checked_at"], r["snapshot_sha256"], r["url"])
-             for r in targets],
+              r["target_url"], r["evidence"], r["advice"], r["checked_at"], r["snapshot_sha256"], r["url"],
+              r["content_status"], r["content_hash"], r["anchor_index"]+1) for r in targets],
         )
 
         if checks:

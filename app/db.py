@@ -147,6 +147,25 @@ CREATE TABLE IF NOT EXISTS scan_job_documents (
     FOREIGN KEY(document_id) REFERENCES policy_documents(id)
 );
 
+CREATE TABLE IF NOT EXISTS regional_selections (
+    job_id INTEGER NOT NULL REFERENCES scan_jobs(id) ON DELETE CASCADE,
+    target_key TEXT NOT NULL, source_label TEXT NOT NULL, identity TEXT NOT NULL,
+    page_number INTEGER NOT NULL, item_index INTEGER NOT NULL,
+    list_digest TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL, selected_at TEXT NOT NULL,
+    document_id INTEGER, snapshot_hash TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(job_id,target_key,identity),
+    UNIQUE(job_id,target_key,page_number,item_index)
+);
+
+CREATE TABLE IF NOT EXISTS regional_link_receipts (
+    job_id INTEGER NOT NULL REFERENCES scan_jobs(id) ON DELETE CASCADE,
+    document_id INTEGER NOT NULL REFERENCES policy_documents(id) ON DELETE CASCADE,
+    snapshot_hash TEXT NOT NULL, anchor_index INTEGER NOT NULL,
+    link_id INTEGER NOT NULL REFERENCES link_checks(id) ON DELETE CASCADE,
+    receipt_json TEXT NOT NULL, digest TEXT NOT NULL,
+    PRIMARY KEY(job_id,document_id,snapshot_hash,anchor_index)
+);
+
 CREATE TABLE IF NOT EXISTS regional_policy_ledger (
     job_id INTEGER NOT NULL REFERENCES scan_jobs(id),
     document_id INTEGER NOT NULL REFERENCES policy_documents(id),

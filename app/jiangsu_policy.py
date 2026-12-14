@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
+import hashlib
 import re
 import unicodedata
 
@@ -50,48 +51,115 @@ def _date(value: str) -> date | None:
         return None
 
 
-def signature_dates(text: str, issuing_agency: str = "") -> list[date]:
-    """Only an adjacent signature block counts, not a date somewhere near an authority name."""
+PARSER_VERSION = "js-text-4.1"
+CATALOG_VERSION = "js-dispositions-2026-12-14.1"
+CHINA = timezone(timedelta(hours=8))
+
+
+def inspection_date(timestamp: str = "") -> date:
+    # Pin to task creation, including resumed work. A new scan is required for a new cutoff.
+    if timestamp:
+        parsed = datetime.fromisoformat(timestamp)
+        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(CHINA).date()
+    return datetime.now(CHINA).date()
+
+
+def body_kind(r: PolicyRecord) -> str:
+    """Non-destructive: original text, attachment identities and snapshot remain intact."""
+    def normalized(s):
+        return re.sub(r"[\x00-\x1f\x7f-\x9f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]", "", compact(s))
+    value = normalized(r.body_text)
+    title = normalized(r.title)
+    has_file = any(l.kind == "附件" for l in r.related_links)
+    if value and title and value == title:
+        return "仅标题"
+    anchors = {normalized(l.link_text) for l in r.related_links
+               if l.source_page_url == r.url and l.link_text}
+    residue = []
+    for line in r.body_text.splitlines():
+        token = normalized(line)
+        if not token or token in anchors or token == title:
+            continue
+        if re.fullmatch(r"(?:附件(?:下载)?|下载|点击下载|关联阅读|政策解读|政策原文|打印|关闭|返回)[0-9一二三四五六七八九十、.:]*", token):
+            continue
+        if re.fullmatch(r"(?:正文|全文|详情|原文|具体内容|详细内容)?(?:请)?(?:详见|见|参见|查看)附件[。.]?", token):
+            has_file = True
+            continue
+        if re.fullmatch(r"(?:\[?图片\]?|图像正文|扫描件|图片正文|图像占位)", token):
+            return "图像待识别"
+        if re.fullmatch(r".{1,200}\.(?:pdf|docx?|xlsx?|ofd|jpe?g|png)", token, re.I):
+            has_file = True
+            continue
+        if token.strip("，。.,:、-"):
+            residue.append(token)
+    if "".join(residue) == title and title:
+        return "仅标题"
+    if residue:
+        return "正文可读"
+    return "仅附件入口" if has_file else "无可核验正文"
+
+
+def signature_dates(text: str, issuing_agency: str = "", district: str = "") -> list[date]:
+    """Bind a contiguous signature block to the issuer, excluding annexes and print dates."""
     lines = [compact(line) for line in (text or "").splitlines() if compact(line)]
     institution = compact(issuing_agency)
-    signatory = re.compile(r"(?:[\u4e00-\u9fff]{2,25}(?:人民政府(?:办公室)?|管理委员会|管理局|委员会|局|中心|办公室)"
-                           r"|(?:市长|县长|区长):?[\u4e00-\u9fff·]{2,9})")
-    found = []
+    owners = {institution, institution.replace("人民政府", "政府")} - {""}
+    if institution.startswith("市") and district in {"宿迁市", "淮安市"}:
+        owners.add(district[:-1] + institution)
+    org = re.compile(r"[\u4e00-\u9fff]{2,32}?(?:人民政府(?:办公室)?|管理委员会|委员会|中心|办公室|局|分局|办事处)")
+    civic = re.fullmatch(r"(.{1,10}?)(市|县|区)(?:人民)?政府", institution)
+    role_name = re.compile(r"(代?)(市|县|区)长:?[\u4e00-\u9fff·]{2,9}")
+    reject = re.compile(r"^(?:根据|引用|附件|转发|原文|参见|抄送|报送|原发文机关|依据|请|由|各|送|关于|按照)")
+    dates = []
+    order_scope = bool(civic and civic[1] + civic[2] + "人民政府令第" in compact(text)[:160])
     for i, line in enumerate(lines):
-        joint = bool(institution and line.endswith(institution)
-                     and signatory.fullmatch(line[:-len(institution)].rstrip("、")))
-        role = re.fullmatch(r"(?:市长|县长|区长):?[\u4e00-\u9fff·]{2,9}", line)
-        # A correctly formatted signature on a quoted letter is not the issuer of this file.
-        # For a disclosed agency require its own name (including genuine joint signatures),
-        # an unambiguous 市政府 abbreviation or a named mayor signing a government order.
-        owner = institution.replace("人民政府", "政府")
-        matched = bool(institution and line.replace("人民政府", "政府") == owner)
-        if not (matched or role or joint or (not institution and signatory.fullmatch(line))):
+        if re.match(r"^(?:附件|附录|附表)(?:[一二三四五六七八九十0-9]+)?(?:[:：]|$)", line):
+            # A linked filename in an enclosure list is not an embedded annex body.
+            if (re.search(r"\.(?:docx?|xlsx?|ofd|pdf|zip|rar)$", line, re.I)
+                    or re.fullmatch(r"附件:.{2,90}(?:示意图|流程图)", line)
+                    or (re.match(r"^附件:1[.、]", line) and "附件1" in lines[i+1:])):
+                continue
+            break
+        if i and re.fullmatch(r"(?:[（(]?此件公开发布[)）]?|.*(?:原文如下|历史来函|来函摘录|原文摘录)[:：]?)", lines[i-1]):
+            break
+        if reject.match(line) or re.search(r"(?:抄送|报送|原文落款|引用原文|落款示例)[:：]?$", "".join(lines[max(0,i-2):i])):
             continue
-        lead = "".join(lines[max(0, i - 2):i])
-        if re.search(r"(?:抄送|报送|原文如下|原文摘录|历史来函|原文落款|引用原文|落款示例|来函摘录)[:：]?$", lead):
-            continue
-        if i and re.fullmatch(r"(?:附件|附录|附表)(?:[一二三四五六七八九十0-9]+)?[:：]?", lines[i - 1]):
-            continue
-        if line.startswith(("根据", "引用", "附件", "转发", "原文", "参见", "抄送", "报送", "原发文机关")):
-            continue
-        # Dates split over inline spans are common in the WPS export.
-        for n in range(i + 1, min(i + 8, len(lines))):
+        role = role_name.fullmatch(line)
+        if role:
+            if not civic or civic[2] != role[2] or (role[1] and not order_scope):
+                continue
+        elif line not in owners and not (org.fullmatch(line) and not institution):
+            # Allow the authorised institution only at a full organisation boundary.
+            block = []
+            for other in reversed(lines[max(0, i-7):i+1]):
+                if reject.match(other) or not re.fullmatch(r"[\u4e00-\u9fff、]{2,128}", other):
+                    break
+                if not all(org.fullmatch(part) for part in other.split("、")):
+                    break
+                block.insert(0, other)
+            if not any(
+                (not left or org.fullmatch(left.rstrip("、"))) and (not right or org.fullmatch(right.lstrip("、")))
+                for part in block for owner in owners if owner in part
+                for left, _, right in [part.partition(owner)]
+            ):
+                continue
+        # WPS often breaks digits and the 年/月/日 units into separate spans.
+        for n in range(i + 1, min(i + 13, len(lines))):
             candidate = "".join(lines[i + 1:n + 1])
             if len(candidate) > 14:
                 break
-            if n + 1 < len(lines) and re.search(r"月\d$", candidate) and re.fullmatch(r"\d日", lines[n + 1]):
+            if n + 1 < len(lines) and re.match(r"^(?:\d?日|印发|施行|公布|发布|生效|通过)", lines[n+1]):
                 continue
             stamp = _date(candidate)
             if stamp:
-                if stamp not in found:
-                    found.append(stamp)
+                if stamp not in dates:
+                    dates.append(stamp)
                 break
-    return found
+    return dates
 
 
-def regional_signature_date(text: str, issuing_agency: str = "") -> date | None:
-    dates = signature_dates(text, issuing_agency)
+def regional_signature_date(text: str, issuing_agency: str = "", district: str = "") -> date | None:
+    dates = signature_dates(text, issuing_agency, district)
     return dates[0] if len(dates) == 1 else None
 
 
@@ -228,33 +296,107 @@ _NEGATIVE = re.compile(
 _ACTIVE = re.compile(r"(?:根据|依据|按照|依照|遵照|执行|沿用|适用)(?:《[^《》]{2,130}》)?[（(：:]?$")
 
 
-def _lifecycle(r: PolicyRecord, audit: Audit):
+def _bound_action(text, title, number, action):
+    """Require local direction and full contiguous identity; don't infer merged/unlabelled rows."""
+    target = re.escape(_norm_num(title)) + r"》?\(?" + re.escape(number)
+    matches = list(re.finditer(target, text))
+    if len(matches) != 1 or text.count(number) != 1:
+        return False
+    m = matches[0]
+    left, right = text[:m.start()], text[m.end():]
+    line = re.split(r"[。！？；]", left)[-1] + "@" + re.split(r"[。！？；]", right)[0]
+    if re.search(r"(?:不得|不予|拟|建议|未予|暂缓|不再|暂不|不适用|不|撤销)(?:宣布失效|废止)", line):
+        return False
+    # A local object followed by a closing predicate (including the two-document SQ notice).
+    if action == "宣布失效":
+        return bool(re.search(r"对《[^。；]{1,300}两份文件宣布失效", line) or
+                    re.search(r"^\)?(?:予以)?宣布失效", right))
+    if re.match(r"^\)?(?:同时|予以)?废止(?:[。；]|$)", right):
+        return "修改" not in line and "部分废止" not in line
+    heading = list(re.finditer(
+        r"(?:决定|规定|文件|通知|办法|附件\d*)?(?:予以|决定)?(?:废止|修改|修订|修正|撤销|失效|保留|继续有效|替代|延续)"
+        r"|附件[一二三四五六七八九十0-9]+(?!版)", left
+    ))
+    if not heading:
+        return False
+    mark = heading[-1]
+    last = mark.group()
+    if not last.endswith("废止") or re.search(r"(?:不|不得|暂缓|拟|未|建议|部分)$", left[:mark.start()]):
+        return False
+    remaining = left[mark.end():]
+    if not (last.endswith(("予以废止", "决定废止")) or
+            remaining.startswith(("的行政规范性文件", "下列", "清单", "文件目录", ":"))):
+        return False
+    # Do not cross a narrative paragraph, another annex or an unrelated table.
+    return not bool(re.search(r"[。；!?！？]|(?:继续执行|适用|保留|另见|引用|报送|附件|部分条款|另行处理)", remaining))
+
+
+def _lifecycle(r: PolicyRecord, audit: Audit, as_of: date):
     current = own_number(r.page_document_number)
+    issuer = compact(r.issuing_agency)
+    city = r.district
+    city_gov = {city+"人民政府", city+"政府", "市政府", "市人民政府"}
+    city_office = {s + "办公室" for s in city_gov}
+
+    def issuer_matches(number):
+        return issuer in (city_office if "政办" in number else city_gov)
+
     actual_title = compact(r.title)
     text = _norm_num(r.body_text)
     bound = "JS-LIFE-001"
+    known = {d["number"] for d in HA_REPEALS + SQ_REPEALS if d["district"] == r.district}
+    if current not in known:
+        for index, paragraph in enumerate(r.body_text.splitlines(), 1):
+            clause = compact(paragraph)
+            markers = re.findall(r"废止|失效|予以修改|作出修改|修改下列|替代|延续实施|过渡期", clause)
+            if markers:
+                audit.note("JS-LIFE-CANDIDATE", "待核",
+                           f"{current or '文号未核'}；{r.district}／{r.issuing_agency}；第{index}行：{paragraph[:220]}；"
+                           f"动作词 {'、'.join(dict.fromkeys(markers))}；时间条件与对象待核；基准日 {as_of}；"
+                           f"段落摘要 {hashlib.sha256(clause.encode()).hexdigest()}",
+                           "疑似处置来源：核对原文、附件、主体、动作、适用日期，人工审核后才更新版本化目录。",
+                           r.url, label="处置依据候选（非问题）")
     for catalog in HA_REPEALS + SQ_REPEALS:
         if catalog["district"] != r.district:
             continue
         ref = catalog["url"]
         source = (f"处置依据 {catalog['number']}，公开 {catalog['published']}，引用核查界线 {catalog['start']}"
-                  f"（不代替法定日期），SHA256={catalog['sha256']}")
+                  f"（不代替法定日期）；署名 {catalog.get('signed', '未单列')}；原件取证 {catalog.get('captured', '见历史登记')}；"
+                  f"SHA256={catalog['sha256']}；目录 {CATALOG_VERSION}；"
+                  f"{catalog.get('condition','仅作人工回查')}；核查基准日 {as_of}")
         decision = current == catalog["number"]
+        start = _date(catalog["start"])
+        if decision:
+            for section, name in catalog.get("amendments", ()):
+                seen = (issuer_matches(current) and "对《" + name + "》予以修改" in text
+                        and actual_title == compact(catalog["title"]))
+                audit.note("JS-LIFE-AMEND", "条款修改" if seen else "未判定",
+                           f"{section} 《{name}》；{source}",
+                           "仅作条款版本回查，不推定整件废止。", ref, label="修改项单列")
         for kind, number, title in catalog["items"]:
             action = "宣布失效" if kind == "宣布失效文件" else "废止"
             detail = f"{kind}｜{action}｜{number}《{title}》；{source}"
             if decision:
                 # A current decision row must independently contain the title AND number.
                 # A truncated page or a similarly named notice must not inherit the registry as its own text.
-                confirmed = (actual_title == compact(catalog["title"])
-                             and re.search(re.escape(_norm_num(title)) + r"[》]?\(?" + re.escape(number), text)
-                             and action in text)
+                confirmed = (issuer_matches(current) and actual_title == compact(catalog["title"])
+                             and _bound_action(text, title, number, action))
                 audit.note("JS-LIFE-INDEX", "清单收录" if confirmed else "未判定", detail,
                            "仅核对处置清单，未对被列文件本身作出违规认定。" if confirmed
                            else "当前页证据不全，请核实原决定及附件，不作为命中。", ref,
                            label="处置清单逐件对照")
                 continue
             if current == number:
+                if not issuer_matches(current):
+                    audit.note(bound, "未判定", detail, "发文主体缺证或不符，不把转发页认作原件。", ref)
+                    continue
+                if not start or as_of < start:
+                    audit.note(bound, "未判定", detail, "尚未到回查界线或起点待核，不提前判旧页。", ref)
+                    continue
+                if actual_title == compact(catalog.get("wrappers", {}).get(number, "")) and actual_title:
+                    audit.note(bound, "待核", detail,
+                               "核实印发通知和所附办法各自适用范围，不将通知直接判为整件废止。", ref, hit=True)
+                    continue
                 if actual_title != compact(title):
                     audit.note(bound, "未判定", detail, "文号相同但标题不同，先核对版本和对象。", ref)
                     continue
@@ -290,9 +432,10 @@ def _lifecycle(r: PolicyRecord, audit: Audit):
                 if (not _NEGATIVE.search(context)
                         and (active or (boundary and re.match(r"^[)）]?(?:继续执行|仍有效|继续有效|仍适用)", right)))):
                     snippets.append(snippet)
-            after = bool(current and r.authored_date and str(r.authored_date.year) in current and not audit.date_conflict
-                         and r.authored_date.isoformat() > catalog["start"]
-                         and r.published_date and r.published_date >= r.authored_date)
+            after = bool(current and r.authored_date and f"〔{r.authored_date.year}〕" in current
+                         and not audit.date_conflict and start and as_of >= start
+                         and (r.authored_date > start or (catalog.get("inclusive") and r.authored_date == start))
+                         and r.published_date and r.authored_date <= r.published_date <= as_of)
             if snippets and after:
                 audit.note("JS-LIFE-002", "待核", f"本件日期 {r.authored_date}，援引：{snippets[0]}；{detail}",
                            "逐条核实适用期、过渡条款、后续修订及当前依据，不据提及判定违法。", ref, hit=True)
@@ -301,9 +444,19 @@ def _lifecycle(r: PolicyRecord, audit: Audit):
                            "未同时证明清单界线后成文和继续适用；仅为提及或时期不明，不自动报错。", ref)
 
 
-def run_checks(record: PolicyRecord) -> Audit:
+def run_checks(record: PolicyRecord, *, as_of: date | None = None) -> Audit:
     audit = Audit()
-    audit.signatures = signature_dates(record.body_text, record.issuing_agency)
+    as_of = as_of or inspection_date()
+    kind = body_kind(record)
+    digest = hashlib.sha256(record.body_text.encode()).hexdigest()
+    audit.note("JS-BODY", kind, f"原始正文 SHA256={digest}；解析 {PARSER_VERSION}；目录 {CATALOG_VERSION}；北京基准日 {as_of}",
+               "仅代表 HTML 正文可读，不代表检查全部通过。" if kind == "正文可读" else
+               "仅审已有独立表头字段；正文文号、落款、援引均未核，须另取原件。", label="正文与版本")
+    if kind != "正文可读":
+        _list_fields(record, audit)
+        _links(record, audit)
+        return audit
+    audit.signatures = signature_dates(record.body_text, record.issuing_agency, record.district)
     audit.order = order_number(record)
     dated_header = record.source_site == SCAN_TARGETS["suqian_zcwj"].label
     dates = "、".join(map(str, audit.signatures))
@@ -328,5 +481,5 @@ def run_checks(record: PolicyRecord) -> Audit:
     _list_fields(record, audit)
     _links(record, audit)
     _orders(record, audit)
-    _lifecycle(record, audit)
+    _lifecycle(record, audit, as_of)
     return audit

@@ -1257,10 +1257,42 @@ function renderSiteHistory(site) {
 }
 
 let regionalJob = null, regionalPage = 1, regionalSerial = 0;
+let regionalScopeRevision = '';
+function regionalScope(job) {
+  const node = $('#regional-scope');
+  const revision = job ? [job.id, job.status, job.examined_count, job.finished_at, job.detail_review_count].join('/') : '';
+  if (regionalScopeRevision === revision) return;
+  regionalScopeRevision = revision;
+  node.textContent = '';
+  if (!job) return;
+  node.textContent = '任务未完成，已访问不等于全文已核。';
+  if (['pending', 'running', 'cooling'].includes(job.status)) return;
+  node.textContent = '正在读取该任务的核查范围…';
+  function display(rows) {
+    if (revision !== regionalScopeRevision) return;
+    node.replaceChildren();
+    for (const row of rows || []) {
+      const p = document.createElement('p');
+      p.textContent = row.source + '：' + row.summary + '。';
+      node.append(p);
+    }
+    if (!node.childElementCount) node.textContent = '选样台账不可还原或暂无归档，不能推定已核。';
+  }
+  if (job.scope_details) return display(job.scope_details);
+  api('/api/jobs/' + job.id + '/policy-checks?page=1&page_size=1')
+    .then(data => { if (data.job_id === job.id) display(data.scope_details); })
+    .catch(() => {
+      if (revision === regionalScopeRevision) {
+        node.textContent = '未能加载核查范围，请先核对导出范围页。';
+        regionalScopeRevision = '';
+      }
+    });
+}
 function renderRegional(site, job) {
   const enabled = ['jiangsu_huaian', 'jiangsu_suqian'].includes(site.key) && !!job;
   $('#regional-results').hidden = !enabled;
   const selected = enabled ? job.id : null;
+  regionalScope(enabled ? job : null);
   if (regionalJob === selected) return;
   regionalJob = selected;
   regionalSerial++;
@@ -1286,7 +1318,7 @@ async function showRegional(page) {
     if (serial !== regionalSerial || regionalJob !== data.job_id) return;
     regionalPage = page;
     const pages = Math.max(1, Math.ceil(data.total / data.page_size));
-    $('#regional-count').textContent = `核查记录 ${fmtNum(data.total)} 项，关联链接待核 ${fmtNum(data.link_review_count)} 项。链接可达不等于已核实全文或政策效力。`;
+    $('#regional-count').textContent = `核查记录 ${fmtNum(data.total)} 项，关联链接待核 ${fmtNum(data.link_review_count)} 项。链接可达不等于已核实全文或政策效力。${(data.scope_details || []).map(r => r.source+'：'+r.summary).join('。')}`;
     list.innerHTML = data.items.map(row => `<article class="finding-card">
       <div class="finding-card-header"><span class="finding-district">${escapeHtml(row.status)}</span>
       <a href="${safeUrl(row.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(row.title)}</a></div>

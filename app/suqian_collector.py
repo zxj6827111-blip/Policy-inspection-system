@@ -633,7 +633,7 @@ class SuqianSzfwjCollector(_SuqianBase):
             invalid_fields.append("发文日期（格式无效）")
         body_text = await _body(page, _SZ_BODY)
         # 表格的 <publishtime> 属于公开时间，只有独立落款可提供成文日期。
-        authored = regional_signature_date(body_text, values.get("发布机构", ""))
+        authored = regional_signature_date(body_text, values.get("发布机构", ""), "宿迁市")
         links = await self._extract_szfwj_detail_links(page, page.url)
         record = PolicyRecord(
             district="宿迁市", title=title, url=page.url,

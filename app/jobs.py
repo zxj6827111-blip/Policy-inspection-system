@@ -23,7 +23,8 @@ from app.domain import (
     SafetyPause,
     ScanPhase,
 )
-from app.jiangsu_policy import secondary_role
+from app.jiangsu_policy import secondary_role, body_kind, inspection_date
+from app import regional_coverage as coverage
 from app.putuo_collector import PUTUO_QUERY_CONTRACT, PutuoDistrictCollector
 from app.repository import PAGE_LINK_CHECK_VERSION, Repository, refresh_job_counts
 from app.rules import EvaluatedFindings, WorkdayCalendar, evaluate_record
@@ -1005,19 +1006,29 @@ class JobManager:
                     inspection.review_reason = "正文不可读或仅有附件，需人工复核"
         return inspection
 
-    def _evaluate_inspection(self, target, inspection, calendar):
+    def _evaluate_inspection(self, target, inspection, calendar, *, job_id=None):
         record = inspection.record
         record.district = target.district
         record.source_site = record.source_site or target.label
         record.header_detected = inspection.header_detected
         record.missing_metadata_fields = self._all_missing_fields(inspection)
-        if inspection.review_reason:
+        pending = target.collector_type in {"huaian", "suqian"} and body_kind(record) != "正文可读"
+        only_body = (pending and record.header_detected and not secondary_role(record.title)
+                     and inspection.review_reason.startswith(("正文不可读", "正文未读取", "未提取到独立正文",
+                                                              "图像正文", "仅定位到附件入口"))
+                     and not any(word in inspection.review_reason for word in ("转载", "原发", "政策解读")))
+        if inspection.review_reason and not only_body:
             # 仍保存原页和可见链接，但所有字段规则均为 not_run，禁止由缺证生成命中/销号。
             return EvaluatedFindings(record), "detail_review", inspection.review_reason
         findings = evaluate_record(
             record, self.db.agency_rules(target.district), calendar,
             knowledge=self._knowledge_for_district(target.district),
+            as_of=inspection_date(self.db.get_job(job_id)["created_at"]) if job_id and
+            target.collector_type in {"huaian", "suqian"} else None,
         )
+        if pending:
+            inspection.review_reason = (inspection.review_reason or body_kind(record)) + "；正文未核实，仅查独立字段"
+            return findings, "detail_review", inspection.review_reason
         if target.key == "suqian_szfwj" and not record.published_date:
             # 文号与独立落款仍可查；普通发文日期并非可靠公开时间，也不以列表日期补齐。
             inspection.review_reason = "缺少唯一可核实的公开时间，时效待人工核验，其他字段按现有证据检查"
@@ -1252,6 +1263,21 @@ class JobManager:
             current_page=1, current_item_index=-1, scan_phase=ScanPhase.IDLE,
         )
 
+    async def _capture_links(self, job_id, document_id, record, checker, *, resume=False):
+        from app.jiangsu_policy import regional
+        local = regional(record)
+        completed = coverage.completed_receipts(self.db, job_id, document_id) if local and resume else set()
+        for index, related in enumerate(record.related_links):
+            if index in completed:
+                continue
+            result = await checker.check(related.kind, related.url, related)
+            if local:
+                from app.regional_content import content_evidence
+                proof = content_evidence(record, related, result)
+                self.repo.save_link_check(job_id, document_id, result, receipt=(index, proof))
+            else:
+                self.repo.save_link_check(job_id, document_id, result)
+
     async def _process_list_item(
         self, job_id, job, target, item, collector, checker, calendar, detail_cache,
         *, generation_item_id: int | None = None,
@@ -1261,12 +1287,16 @@ class JobManager:
             job["mode"] == "incremental" or str(job.get("completion_kind") or "") == "full_reconcile"
         ) else None
         regional = target.collector_type in {"huaian", "suqian"}
+        if regional:
+            coverage.select(self.db, job_id, target, item)
         cached = detail_cache.get(item.url)
         if regional and cached and (not cached[0].record or cached[0].review_reason
                                     or not cached[0].header_detected or item.doc_flag == "external"):
             cached = None
         if cached:
             inspection, document_id = cached
+            if regional and document_id:
+                coverage.mark_open(self.db, job_id, target, item, document_id)
             detail_status = "reused_current_no_header" if inspection.record is None else "reused_current_detail"
             reason = "同一任务中该 URL 已在另一来源完成详情检查，复用当前任务结果"
             self._record_item_result(
@@ -1414,8 +1444,12 @@ class JobManager:
                 )
             return
         record = inspection.record
-        findings, detail_status, reason = self._evaluate_inspection(target, inspection, calendar)
+        findings, detail_status, reason = self._evaluate_inspection(target, inspection, calendar, job_id=job_id)
+        if regional:
+            coverage.guard_snapshot(self.db, job_id, target, item, record)
         document_id = self.repo.save_record(job_id, record, findings)
+        if regional:
+            coverage.mark_open(self.db, job_id, target, item, document_id)
         if inspection.review_reason:
             self.repo.record_scan_exception(job_id, item, "detail_review", reason, needs_review=True)
         self.repo.record_job_document(
@@ -1423,9 +1457,7 @@ class JobManager:
             "checking_links", "关联链接检查进行中",
         )
         self.db.update_job(job_id, current_url=record.url)
-        for related in record.related_links:
-            link_result = await checker.check(related.kind, related.url, related)
-            self.repo.save_link_check(job_id, document_id, link_result)
+        await self._capture_links(job_id, document_id, record, checker, resume=regional)
         self.repo.record_job_document(
             job_id, document_id, target.label, item.page_number, item.item_index, "processed", reason
         )
@@ -1547,16 +1579,18 @@ class JobManager:
                     self.db.add_job_event(job_id, "exception_resolved", "收尾复测无表头 PASS", exception["url"])
                     continue
                 record = inspection.record
-                findings, detail_status, reason = self._evaluate_inspection(target, inspection, calendar)
+                findings, detail_status, reason = self._evaluate_inspection(target, inspection, calendar, job_id=job_id)
+                regional = target.collector_type in {"huaian", "suqian"}
+                if regional:
+                    coverage.guard_snapshot(self.db, job_id, target, item, record)
                 document_id = self.repo.save_record(job_id, record, findings)
+                if regional:
+                    coverage.mark_open(self.db, job_id, target, item, document_id)
                 self.repo.record_job_document(
                     job_id, document_id, target.label, int(exception["page_number"]),
                     int(exception["item_index"]), "retest_checking_links", "收尾复测成功，补充关联链接检查",
                 )
-                for related in record.related_links:
-                    self.repo.save_link_check(
-                        job_id, document_id, await checker.check(related.kind, related.url, related)
-                    )
+                await self._capture_links(job_id, document_id, record, checker, resume=regional)
                 self.repo.record_job_document(
                     job_id, document_id, target.label, int(exception["page_number"]),
                     int(exception["item_index"]), "retest_processed", reason,
@@ -1637,7 +1671,7 @@ class JobManager:
                     f"无法确认整改，保留原问题：{(row['title'] or '')[:40]}", row["url"],
                 )
                 continue
-            findings, detail_status, reason = self._evaluate_inspection(target, inspection, calendar)
+            findings, detail_status, reason = self._evaluate_inspection(target, inspection, calendar, job_id=job_id)
             if inspection.review_reason:
                 self.repo.record_scan_exception(job_id, item, "detail_review", reason, needs_review=True)
             document_id = self.repo.save_record(job_id, record, findings)
@@ -1646,10 +1680,7 @@ class JobManager:
                     "SELECT COUNT(*) FROM supported_finding_closures WHERE job_id=? AND document_id=?",
                     (job_id, document_id),
                 ).fetchone()[0]
-            for related in record.related_links:
-                self.repo.save_link_check(
-                    job_id, document_id, await checker.check(related.kind, related.url, related)
-                )
+            await self._capture_links(job_id, document_id, record, checker)
             self._record_item_result(
                 job_id, item, inspection,
                 detail_status=detail_status, document_id=document_id, baseline_job_id=baseline_job_id,

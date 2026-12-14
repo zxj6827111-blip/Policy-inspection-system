@@ -34,6 +34,7 @@ from app.config import (
 )
 from app.db import Database, utc_now
 from app.exporter import download_bytes
+from app import regional_coverage as coverage
 from app.regional_targets import regional_checks, regional_targets
 from app.task_snapshot import (
     REVIEW_COUNT_HELP, attach_review_counts, finding_rows, regional_link_reviews, regional_policy_checks,
@@ -546,6 +547,16 @@ async def get_job(job_id: int, _user: CurrentUser = Depends(require_login)):
             "review_required" if payload["detail_review_count"] or payload["link_review_count"]
             else payload["coverage_status"]
         )
+        if job["status"] not in {"pending", "running", "cooling"} and conn.execute(
+            """SELECT 1 FROM regional_selections WHERE job_id=? UNION ALL SELECT 1 FROM scan_item_results
+               WHERE job_id=? AND (target_key GLOB 'huaian_*' OR target_key GLOB 'suqian_*') LIMIT 1""",
+            (job_id, job_id),
+        ).fetchone():
+            outline = coverage.summaries(coverage.selections(conn, job_id), regional_policy_checks(conn, job_id),
+                                         regional_targets(conn, job_id))
+            payload["scope_details"] = list(outline.values())
+            if not outline or any(row["pending"] for row in outline.values()):
+                payload["detail_coverage_status"] = "review_required"
         payload.update(compute_counts_from_rows([dict(r) for r in rows]))
         attach_review_counts(conn, [payload])
     payload["count_definitions"] = {**COUNT_FIELD_HELP, **REVIEW_COUNT_HELP}
@@ -762,11 +773,21 @@ def policy_checks(
         conn.execute("BEGIN")
         if not conn.execute("SELECT 1 FROM scan_jobs WHERE id=? AND deleted_at IS NULL", (job_id,)).fetchone():
             raise HTTPException(404, "任务不存在")
-        rows = regional_policy_checks(conn, job_id) + regional_targets(conn, job_id) + regional_checks(conn, job_id)
+        fields, links = regional_policy_checks(conn, job_id), regional_targets(conn, job_id)
+        selected = coverage.selections(conn, job_id)
+        outline = coverage.summaries(selected, fields, links)
+        rows = fields + links + regional_checks(conn, job_id)
+        for s in selected:
+            if not coverage.status(s).startswith("已归档"):
+                rows.append(dict(rule_code="JS-SELECTION", source_site=s["source_label"], title=s["title"],
+                                 status=coverage.status(s), label="选样未归档", evidence=s["reason"] or "未完成",
+                                 url="" if "/zcwjk/unresolved/" in s["url"] else s["url"],
+                                 snapshot_sha256=s["snapshot_hash"], advice="核对中断进度或另建批次。"))
         offset = (page - 1) * page_size
         return {
             "job_id": job_id, "page": page, "page_size": page_size, "total": len(rows),
             "items": rows[offset:offset + page_size],
+            "scope_details": list(outline.values()),
             "link_review_count": len(regional_link_reviews(conn, job_id)),
         }
 

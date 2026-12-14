@@ -44,6 +44,7 @@ RULE_VERSIONS = {
     "ORG-004": "1.0.0",
     "ORG-005": "1.0.0",
     **dict.fromkeys(js.LABELS, "1.0.0"),
+    **dict.fromkeys(("JS-DATE-003", "JS-LIFE-001", "JS-LIFE-002"), "2.0.0"),
 }
 
 
@@ -515,13 +516,15 @@ def evaluate_record(
     knowledge: list[OrgRecord] | None = None,
     *,
     include_legacy_agency: bool = True,
+    as_of: date | None = None,
 ) -> list[Finding]:
     findings = EvaluatedFindings(record)
     outcomes = findings.outcomes
     local = js.regional(record)
-    if local and (not record.header_detected or not record.body_text.strip() or js.secondary_role(record.title)):
+    if local and (not record.header_detected or js.secondary_role(record.title)):
         return findings
-    audit = js.run_checks(record) if local else js.Audit()
+    body_pending = local and js.body_kind(record) != "正文可读"
+    audit = js.run_checks(record, as_of=as_of) if local else js.Audit()
     findings.regional_checks = audit.rows
     outcomes.update(audit.outcomes)
     for code, outcome in audit.outcomes.items():
@@ -541,11 +544,11 @@ def evaluate_record(
     outcomes["META-001"] = "not_applicable" if not record.header_detected else "insufficient"
     # Only complete, actually populated fields can close a previous missing-header finding.
     crossposted_order = bool(audit.order and record.issuing_agency != record.district + "人民政府")
-    if not crossposted_order and _metadata_complete(record):
+    if not body_pending and not crossposted_order and _metadata_complete(record):
         outcomes["META-001"] = "pass"
     outcomes["DOC-001"] = outcomes["DOC-002"] = outcomes["DOC-003"] = "insufficient"
     outcomes["DATE-001"] = outcomes["DATE-002"] = "insufficient"
-    missing_fields = [f for f in record.missing_metadata_fields if not (audit.order and f == "文号")]
+    missing_fields = [f for f in record.missing_metadata_fields if not ((audit.order or body_pending) and f == "文号")]
     if record.header_detected and missing_fields and not crossposted_order:
         missing = "、".join(missing_fields)
         findings.append(
@@ -578,7 +581,7 @@ def evaluate_record(
     if local and body_numbers and (not all(js.own_number(n) for n in body_numbers) or
                                    re.search(r"^(?:附件|转发|抄送|依据|根据|参照)[：:]?$", record.body_text.splitlines()[0].strip())):
         body_numbers = []
-    if page_number and body_numbers and not crossposted_order:
+    if page_number and body_numbers and not body_pending and not crossposted_order:
         normalized_body = [normalize_document_number(number) for number in body_numbers]
         if (
             record.body_text.strip() and len(normalized_body) == 1
@@ -618,6 +621,8 @@ def evaluate_record(
             )
 
     authored = record.authored_date
+    if body_pending and record.source_site != SCAN_TARGETS["suqian_zcwj"].label:
+        authored = None  # on these sites the date was inferred from HTML
     if authored and page_number and not audit.date_conflict and not crossposted_order:
         match = DOC_NUMBER_RE.search(page_number)
         if (
@@ -692,8 +697,12 @@ def evaluate_record(
                     )
                 )
 
-    # New organization rules (knowledge-based)
-    if knowledge:
+    # Do not send title-only pages to organisation/body checks or close earlier findings.
+    if body_pending:
+        for code, outcome in outcomes.items():
+            if outcome == "pass":
+                outcomes[code] = "insufficient"
+    elif knowledge:
         findings.extend(evaluate_organization_rules(record, knowledge))
     elif include_legacy_agency:
         # Fall back to legacy agency_rows path for unit tests without knowledge
@@ -716,6 +725,8 @@ def evaluate_record(
                   "DATE-001": "公开间隔", "DATE-002": "公开与成文顺序"}
         status = {"pass": "一致或范围内", "hit": "命中"}
         checks = [f"{label}：{status.get(outcomes[code], '未判定')}" for code, label in labels.items()]
+        if body_pending:
+            checks.append("正文缺证，未据此销号")
         findings.regional_checks.insert(0, dict(
             rule_code="JS-COVERAGE", label="基础字段核查", status="分项记录",
             evidence="；".join(checks) + f"。文号：{record.page_document_number or '未取得'}；"

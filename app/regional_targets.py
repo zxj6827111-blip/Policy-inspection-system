@@ -20,19 +20,18 @@ def regional_targets(conn: sqlite3.Connection, job_id: int) -> list[dict]:
         key = (row["visible"], row["link_kind"], row["original_url"], row["source_area"],
                row["source_page_url"], row["link_text"])
         anchors[row["document_id"]][key] = row
-    if not anchors:
-        return []
+    from app.regional_coverage import receipts
+    sealed = receipts(conn, job_id)
     result = []
     for doc in conn.execute(
         """SELECT s.* FROM document_snapshots s JOIN scan_jobs j ON j.id=s.job_id
            WHERE j.deleted_at IS NULL AND s.job_id=? AND s.document_id IN (
+             SELECT document_id FROM regional_selections WHERE job_id=? UNION
              SELECT document_id FROM scan_item_results WHERE job_id=?
              AND (target_key GLOB 'huaian_*' OR target_key GLOB 'suqian_*'))
-           ORDER BY s.document_id""", (job_id, job_id)
+           ORDER BY s.document_id""", (job_id, job_id, job_id)
     ):
         doc_id = doc["document_id"]
-        if doc_id not in anchors:
-            continue
         try:
             raw = json.loads(doc["raw_json"])
         except (TypeError, ValueError):
@@ -40,7 +39,10 @@ def regional_targets(conn: sqlite3.Connection, job_id: int) -> list[dict]:
         if not isinstance(raw, dict) or not isinstance(raw.get("related_links"), list):
             continue
         digest = hashlib.sha256(doc["raw_json"].encode()).hexdigest()
-        for link in raw["related_links"]:
+        candidates = set()
+        seen = set()
+        document_rows = []
+        for index, link in enumerate(raw["related_links"]):
             if not isinstance(link, dict):
                 continue
             visible = link.get("visible", True)
@@ -49,14 +51,24 @@ def regional_targets(conn: sqlite3.Connection, job_id: int) -> list[dict]:
             key = (visible,) + tuple(str(link.get(k, "")) for k in (
                 "kind", "url", "source_area", "source_page_url", "link_text"
             ))
-            row = anchors[doc_id].pop(key, None)
-            if not row or not row["source_page_url"] or not row["source_area"]:
-                continue
+            row = anchors[doc_id].get(key)
+            proof = sealed.get((doc_id,index), {})
+            partial = not row or not row["source_page_url"] or not row["source_area"] or row["source_page_url"] != raw.get("url")
+            if key in seen and not proof:
+                partial = True  # don't use one receipt for another identical control
+            seen.add(key)
+            if partial:
+                row = dict(source_area=key[3], link_kind=key[1], original_url=key[2], link_text=key[5],
+                           status_code=None, review_status="", evidence="", page_title="", error_type="缺少同控件回执",
+                           id=None, checked_at="")
+                proof = {}
             status = row["status_code"]
             transient = status in {401, 403, 408, 429, 493} or (isinstance(status, int) and status >= 500)
             file_received = row["link_kind"] == "附件" and row["evidence"].startswith("download_size=")
             state = "待核"
-            if not visible:
+            if partial:
+                state = "未执行"
+            elif not visible:
                 state = "已声明未呈现"
             elif not transient and row["review_status"] == "confirmed":
                 if row["result"] == "ok":
@@ -75,12 +87,35 @@ def regional_targets(conn: sqlite3.Connection, job_id: int) -> list[dict]:
                 row["source_area"], row["link_text"], f"HTTP {status}" if status else "",
                 row["page_title"], row["error_type"], row["evidence"],
             ) if v)
-            result.append(dict(
+            verified = (proof.get("status") == "已核对" and not transient and visible
+                        and state in {"取得文件响应", "仅链接可达"} and
+                        bool(re.fullmatch(r"[a-f0-9]{64}", proof.get("content_hash", ""))))
+            content_status = "已核对" if verified else ("未执行" if partial else "待核")
+            if verified and proof.get("main_text_sha256"):
+                candidates.add(proof["content_hash"])
+            document_rows.append(dict(
+                anchor_index=index, content_status=content_status,
+                content_hash=proof.get("content_hash", ""), candidate=bool(verified and proof.get("main_text_sha256")),
+                content_detail=proof.get("evidence","无同快照内容证据"),
                 document_id=doc_id, snapshot_id=doc["id"], snapshot_sha256=digest,
                 source_site=raw.get("source_site", ""), title=raw.get("title", ""), url=raw.get("url", ""),
-                rule_code="JS-LINK-TRACE", label=row["link_kind"], status=state, evidence=detail, advice=note,
+                rule_code="JS-LINK-TRACE", label=row["link_kind"], status=state, evidence=detail,
+                advice=proof.get("advice") if verified else note + proof.get("advice", ""),
                 reference_url="", target_url=row["original_url"], check_id=row["id"], checked_at=row["checked_at"],
             ))
+        ambiguous = len(candidates) != 1 or any(
+            r["label"] == "附件" and r["content_status"] != "已核对" for r in document_rows)
+        for row in document_rows:
+            if row.pop("candidate"):
+                if ambiguous:
+                    row["content_status"] = "待核"
+                    row["advice"] = "多份附件内容不同或缺证，不能认定唯一主文。"
+                else:
+                    row["main_verified"] = True
+                    row["content_detail"] += "；主附件依据已核，不替代 HTML 正文检查"
+            row["advice"] = f"内容：{row['content_status']}；{row['advice']}"
+            row["evidence"] += f"；入口 {row['anchor_index']+1}；{row['content_detail']}"
+            result.append(row)
     return result
 
 
