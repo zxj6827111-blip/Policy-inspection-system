@@ -485,7 +485,7 @@ class HuaianCollector(BrowserCollector):
             source_id=clean_field(values.get("索引号")),
             source_site=self.target.label, issuing_agency=clean_field(values.get("发布机构")),
             page_document_number=clean_field(values.get("文号")),
-            published_date=published, authored_date=regional_signature_date(body_text, values.get("发布机构") or "", "淮安市"),
+            published_date=published, authored_date=regional_signature_date(body_text, values.get("发布机构") or "", "淮安市", require_outer=True),
             effectiveness=clean_field(values.get("时效说明")),
             body_text=body_text, body_document_numbers=extract_declared_document_numbers(body_text),
             related_links=links, topic_category=clean_field(values.get("主题分类")),

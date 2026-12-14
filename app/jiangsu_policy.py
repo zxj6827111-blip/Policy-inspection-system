@@ -51,7 +51,7 @@ def _date(value: str) -> date | None:
         return None
 
 
-PARSER_VERSION = "js-text-4.2"
+PARSER_VERSION = "js-text-4.3"
 CATALOG_VERSION = "js-dispositions-2026-12-14.1"
 CHINA = timezone(timedelta(hours=8))
 
@@ -76,7 +76,16 @@ def body_kind(r: PolicyRecord) -> str:
     anchors = {normalized(l.link_text) for l in r.related_links
                if l.source_page_url == r.url and l.link_text}
     residue = []
-    saw_title = saw_image = saw_pointer = False
+    saw_title = saw_image = saw_pointer = saw_meta = False
+    agency = normalized(r.issuing_agency)
+    headers = {title, agency, normalized(r.page_document_number), agency + "文件" if agency else ""} - {""}
+    if agency.startswith("市") and r.district:
+        headers.add(normalized(r.district[:-1]) + agency)
+    # Separate field-shaped spans from text before asking whether a passage is substantive.
+    metadata = re.compile(r"^(?:公文标题|文件标题|标题|发文机关|发布机构|发文机构|文号|发文字号|索引号|"
+                          r"公开日期|发布日期|发文日期|成文日期|落款日期|签署日期):")
+    carrier = re.compile(r"^(?:(?:本|该|此|上述|相关)?(?:政策|文件|材料|公文|通知|文)?"
+                         r"(?:正文|全文|原文|详情|(?:具体|详细|主要|相关|全部)?内容|解读(?:内容)?)):?")
     for line in re.split(r"[\r\n。；;！？!?]+", r.body_text):
         token = normalized(line)
         if not token:
@@ -87,9 +96,22 @@ def body_kind(r: PolicyRecord) -> str:
             bare = bare[len(title):].strip("，。.,:、-")
         if not bare or token in anchors or bare in anchors:
             continue
+        value_only = metadata.sub("", bare)
+        if (value_only in headers or _date(value_only)
+                or (own_number(value_only) and not re.search(r"适用|执行|沿用|遵照|依据|根据|按照|依照", value_only))
+                or re.fullmatch(r"(?:代?(?:市|区|县)长|签发人|联系人):?[\u4e00-\u9fff·]{2,9}", value_only)
+                or re.fullmatch(r"[\u4e00-\u9fff]{2,40}(?:人民政府(?:办公室)?|局|委员会|中心|办事处)(?:盖章)?", value_only)
+                or re.fullmatch(r"\d{1,4}[./年月日-]?|[年月日]", value_only)
+                or re.fullmatch(r"(?:第)?\d+页(?:共\d+页)?|[-—]+\d+[-—]+", value_only)):
+            saw_meta = True
+            continue
         # Unwrap an administrative footer only when it accounts for the entire line.
         notice = (bare[1:-1].strip("。.") if (bare[0], bare[-1]) in
                   {("(", ")"), ("【","】"), ("[","]")} else bare)
+        if re.fullmatch(r"(?:(?:本页|此页|以下|下页)(?:为|系)?|无正文,?)*(?:无正文,?)?"
+                        r"(?:(?:以下|此页|下页|本页)(?:为|系)?)?(?:签字|签署|签名|签章|盖章|签字盖章|签署盖章)(?:页|处)", notice):
+            saw_pointer = True
+            continue
         if re.fullmatch(r"(?:此页|本页|该页|此处|本件|此件|以下|本文件)?(?:无正文|暂无正文|无内容|无文本|"
                         r"无正文内容|无实质内容|正文为空|正文略|(?:暂无|尚无|无)(?:政策)?解读(?:内容)?|(?:政策)?解读略|"
                         r"略|留白|有删减|公开发布|主动公开|依申请公开|"
@@ -100,7 +122,7 @@ def body_kind(r: PolicyRecord) -> str:
                         r"(?:另附|附后|见后附|另行附上|以附件为准|另见附件|见下页|见附页|请见下方)", notice):
             has_file = saw_pointer = True
             continue
-        hint = re.sub(r"^(?:正文|全文|详情|原文|具体内容|详细内容|相关内容|(?:政策)?解读(?:内容)?):?", "", notice)
+        hint = carrier.sub("", notice)
         hint = re.sub(r"\((?:请)?(?:点击)?(?:查看|下载|打开|查阅|另附|附后)\)$", "", hint)
         # Bare short text is not automatically an action prompt.
         if not hint:
@@ -125,10 +147,8 @@ def body_kind(r: PolicyRecord) -> str:
             has_file = True
             continue
         residue.append(token)
-    if saw_pointer or saw_image:
-        # A title, number, issuer and signature cannot make a download cue into a paragraph.
-        scaffolding = {normalized(r.issuing_agency), normalized(r.page_document_number), title}
-        residue = [s for s in residue if s not in scaffolding and not _date(s) and not own_number(s)]
+    if not residue and saw_meta and not (saw_pointer or saw_image or has_file):
+        return "仅表头或署名"
     if saw_image and not residue:
         return "图像待识别"
     if not residue and saw_title and not has_file:
@@ -140,7 +160,8 @@ def body_kind(r: PolicyRecord) -> str:
     return "仅附件入口" if has_file else "无可核验正文"
 
 
-def signature_dates(text: str, issuing_agency: str = "", district: str = "") -> list[date]:
+def signature_dates(text: str, issuing_agency: str = "", district: str = "", *,
+                    require_outer=False) -> list[date]:
     """Bind a contiguous signature block to the issuer, excluding annexes and print dates."""
     lines = [compact(line) for line in (text or "").splitlines() if compact(line)]
     institution = compact(issuing_agency)
@@ -152,6 +173,22 @@ def signature_dates(text: str, issuing_agency: str = "", district: str = "") -> 
     role_name = re.compile(r"(代?)(市|县|区)长:?[\u4e00-\u9fff·]{2,9}")
     reject = re.compile(r"^(?:根据|引用|附件|转发|原文|参见|抄送|报送|原发文机关|依据|请|由|各|送|关于|按照)")
     dates = []
+    authoritative = set()
+    # A signatory is neither proof of a current policy nor a binding of a
+    # generic role to a municipal order. Require an outer operative sentence,
+    # a current addressee, or an explicit matching order header on collector paths.
+    established = False
+    embedded = re.compile(
+        r"^(?:[（(【]?附件[)）】]?|(?:以下|下列|下面|上文|本段|下文|附后).{0,28}?"
+        r"(?:原文|引文|引用|摘录|照录|来函|来文|引述|旧件|旧文|原件|原函|原通知|原文件)|"
+        r"(?:历史|此前|以往|原有|转引|引述|引用|来文|摘录|摘引|原文|照录|旧件|原通知|转载|原函)"
+        r".{0,46}(?:原文|照录|如下|摘录|旧件|来文|来函|通知|原件|批复)?)[:：]?$"
+    )
+    outer = re.compile(
+        r"^(?:各.{1,100}|.{2,45}(?:局|委员会|政府|办公室|公司|单位|管理处)):$|"
+        r"(?:同意|批准|执行|施行|公布|印发|批复|通知|决定|转发|遵照|办理|贯彻|落实|实施|复函|公告|通告|收悉|废止|"
+        r"答复|予以|核准|命令|发布|报送|修订|组织|现将|现就|现作|现予|应当|不得|特此).*[。；;！!]$"
+    )
     order_scope = bool(civic and civic[1] + civic[2] + "人民政府令第" in compact(text)[:160])
     for i, line in enumerate(lines):
         if re.match(r"^(?:附件|附录|附表)(?:\(?[一二三四五六七八九十0-9]+|[:：]|$)", line):
@@ -161,6 +198,11 @@ def signature_dates(text: str, issuing_agency: str = "", district: str = "") -> 
                     or (re.match(r"^附件:1[.、]", line) and "附件1" in lines[i+1:])):
                 continue
             break
+        if (embedded.fullmatch(line) and not outer.search(line)) or (line.endswith(":") and
+                re.search(r"原文|旧件|来文|来函|引自|照录|引用|引述|摘录|节选|其他单位|第三方|落款示例", line)):
+            break
+        if outer.search(line):
+            established = True
         if i and re.fullmatch(
             r"(?:[（(]?此件公开发布[)）]?|.*(?:原(?:文|文件|通知|函|来函|决定|通告)|所附文件|转发材料|来函)"
             r"(?:全文|正文|内容)?(?:如下|摘录|照录)[:：]?|历史来函[:：]?)", lines[i-1]
@@ -191,6 +233,14 @@ def signature_dates(text: str, issuing_agency: str = "", district: str = "") -> 
                 for left, _, right in [part.partition(owner)]
             ):
                 continue
+        # Low-level callers may inspect a detached signature block, but the
+        # collectors never infer an authored date from such a fragment.
+        if not established and not order_scope:
+            if require_outer or any(
+                    not (org.fullmatch(previous) or role_name.fullmatch(previous)
+                         or _date(previous) or previous.startswith("附件:"))
+                    for previous in lines[:i]):
+                continue
         # WPS often breaks digits and the 年/月/日 units into separate spans.
         for n in range(i + 1, min(i + 13, len(lines))):
             candidate = "".join(lines[i + 1:n + 1])
@@ -200,14 +250,19 @@ def signature_dates(text: str, issuing_agency: str = "", district: str = "") -> 
                 continue
             stamp = _date(candidate)
             if stamp:
+                if (role and order_scope) or (not role and institution):
+                    authoritative.add(stamp)
                 if stamp not in dates:
                     dates.append(stamp)
                 break
-    return dates
+    # Conflicting dates remain useful as a manual diagnostic; a lone role
+    # without an authenticated issuing authority is never a fallback date.
+    return dates if len(dates) > 1 or authoritative else []
 
 
-def regional_signature_date(text: str, issuing_agency: str = "", district: str = "") -> date | None:
-    dates = signature_dates(text, issuing_agency, district)
+def regional_signature_date(text: str, issuing_agency: str = "", district: str = "", *,
+                            require_outer=False) -> date | None:
+    dates = signature_dates(text, issuing_agency, district, require_outer=require_outer)
     return dates[0] if len(dates) == 1 else None
 
 
@@ -525,6 +580,17 @@ def run_checks(record: PolicyRecord, *, as_of: date | None = None) -> Audit:
                "仅代表 HTML 正文可读，不代表检查全部通过。" if kind == "正文可读" else
                "仅审已有独立表头字段；正文文号、落款、援引均未核，须另取原件。", label="正文与版本")
     if kind != "正文可读":
+        if (kind == "仅表头或署名" and record.source_site == SCAN_TARGETS["suqian_zcwj"].label
+                and record.authored_date):
+            # A dated issuer fragment can contradict the independent header.
+            # It cannot prove the body was read or produce an inferred date.
+            stamps = signature_dates(record.body_text, record.issuing_agency, record.district)
+            if stamps and (len(stamps) > 1 or record.authored_date not in stamps):
+                audit.date_conflict = True
+                inverted = bool(record.published_date and record.published_date < record.authored_date)
+                audit.note("JS-DATE-003", "待核",
+                           f"详情发文日：{record.authored_date}；署名片段：{'、'.join(map(str, stamps))}",
+                           "仅提示独立表头与可见署名片段不一致，全文仍未核。", hit=not inverted)
         _list_fields(record, audit)
         _links(record, audit)
         return audit

@@ -246,6 +246,10 @@ def test_unread_action_only_bodies(text):
 @pytest.mark.parametrize("text", [
     "起草说明\n请核对第三方意见：\n市长：李测试\n2026年5月21日",
     "附件一 旧文件\n淮安市人民政府\n2026年5月21日",
+    "以下为原文：\n市长：丁某某\n2026年5月21日",
+    "历史来文\n淮安市人民政府\n2026年5月21日",
+    "下面引用其他单位旧件：\n市长：张三\n2026年5月21日",
+    "现予执行。\n原通知照录：\n淮安市人民政府\n2026年5月21日",
     "转发某来函\n原文件如下：\n市长：李测试\n2026年5月21日",
     "附件（2）关于转发的规定\n淮安市人民政府\n2026年5月21日",
     "原通知全文如下：\n淮安市人民政府\n2026年5月21日",
@@ -289,3 +293,32 @@ def test_non_operative_citation_remains_insufficient(prefix,suffix):
     assert not any(f.rule_code=="JS-LIFE-002" for f in evaluate_record(doc, [], WorkdayCalendar()))
     current = replace(doc, body_text=f"原规定已废止。请根据{n}办理。")
     assert run_checks(current).outcomes["JS-LIFE-002"] == "hit"
+
+
+@pytest.mark.parametrize("body", [
+    "测试标题\n淮政规〔2026〕12号\n淮安市人民政府\n2026年12月14日",
+    "文件标题：测试标题\n发布机构：淮安市人民政府\n文号：淮政规〔2026〕12号\n成文日期：2026年12月14日",
+    "测试标题\n淮政规〔2026〕12号\n淮安市人民政府\n2026年12月14日\n原文.pdf",
+    "本文内容详见附件。", "政策原文请点击下载。", "文件内容详见附件。", "（此页无正文，以下为签字盖章页）",
+])
+def test_record_envelope_is_not_body(body):
+    record = sample(body_text=body)
+    assert body_kind(record) != "正文可读"
+    assert body_kind(replace(record, body_text="同意该方案。\n"+body)) == "正文可读"
+    assert not any(x == "pass" for x in evaluate_record(record, [], WorkdayCalendar()).outcomes.values())
+
+
+@pytest.mark.parametrize("fragment", [
+    "现予执行。\n市长：张三\n2026年5月21日",
+    "测试标题\n淮政发〔2026〕12号\n淮安市人民政府\n2026年5月21日",
+])
+def test_ambiguous_signature_blocks_do_not_authorize_an_inferred_date(fragment):
+    outer = "现予转发，请遵照执行。\n淮安市人民政府\n2026年6月1日\n"
+    for text in (fragment, outer + fragment):
+        # The second block has no explicit boundary; neither conflicting date is safe.
+        stamp = regional_signature_date(text, "淮安市人民政府", "淮安市", require_outer=True)
+        assert stamp is None
+        record = sample(body_text=text, authored_date=stamp, published_date=date(2026,5,1))
+        assert not any(f.allow_customer_output for f in evaluate_record(record,[],WorkdayCalendar()))
+    assert regional_signature_date(outer + "附件：\n" + fragment, "淮安市人民政府",
+                                   "淮安市", require_outer=True) == date(2026,6,1)

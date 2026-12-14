@@ -228,6 +228,8 @@ def test_suqian_source_and_attachment_binding():
 @pytest.mark.parametrize("ext,pack", [("pdf",pdf), ("docx",docx)])
 @pytest.mark.parametrize("line,readable", [
     ("正文见附件1。",False), ("附件（另附）。",False),
+    ("文件内容详见附件。",False), ("本文内容详见附件。",False), ("政策原文请点击下载。",False),
+    ("（此页无正文，以下为签字盖章页）",False),
     ("暂无解读。",False), ("请点击下载。此页无正文。",False),
     ("详见附件。",False), ("此页无正文。",False), ("请点击下载。",False),
     ("原文另附。",False), ("此件公开发布。",False), ("（此页无正文）",False),
