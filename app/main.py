@@ -34,7 +34,7 @@ from app.config import (
 )
 from app.db import Database, utc_now
 from app.exporter import download_bytes
-from app.regional_targets import regional_targets
+from app.regional_targets import regional_checks, regional_targets
 from app.task_snapshot import (
     REVIEW_COUNT_HELP, attach_review_counts, finding_rows, regional_link_reviews, regional_policy_checks,
 )
@@ -762,7 +762,7 @@ def policy_checks(
         conn.execute("BEGIN")
         if not conn.execute("SELECT 1 FROM scan_jobs WHERE id=? AND deleted_at IS NULL", (job_id,)).fetchone():
             raise HTTPException(404, "任务不存在")
-        rows = regional_policy_checks(conn, job_id) + regional_targets(conn, job_id)
+        rows = regional_policy_checks(conn, job_id) + regional_targets(conn, job_id) + regional_checks(conn, job_id)
         offset = (page - 1) * page_size
         return {
             "job_id": job_id, "page": page, "page_size": page_size, "total": len(rows),

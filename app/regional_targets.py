@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 import hashlib
 import json
+import re
 import sqlite3
 
 
@@ -81,3 +82,79 @@ def regional_targets(conn: sqlite3.Connection, job_id: int) -> list[dict]:
                 reference_url="", target_url=row["original_url"], check_id=row["id"], checked_at=row["checked_at"],
             ))
     return result
+
+
+def regional_checks(conn: sqlite3.Connection, job_id: int) -> list[dict]:
+    """Supplementary evidence only. Never infer the result from a mutable document or HTTP 200."""
+    from app.db import utc_now
+    from app.task_snapshot import snapshot_fields
+
+    checks = []
+    now = utc_now()
+    # M3's scope includes immutable evidence. "ok" by itself, or another run's
+    # last attachment status, cannot certify a check on this version of the document.
+    for item in conn.execute(
+        """SELECT m.*, s.id AS doc_snapshot_id, s.raw_json, s.captured_at AS doc_captured_at, a.url AS target
+           FROM m3_scoped_checks m JOIN scan_jobs j ON j.id=m.job_id
+           LEFT JOIN document_snapshots s ON s.document_id=m.document_id AND s.job_id=m.job_id
+           LEFT JOIN attachment_records a ON a.document_id=m.document_id AND 'att:' || a.id=m.object_key
+           WHERE m.job_id=? AND j.deleted_at IS NULL AND EXISTS (
+               SELECT 1 FROM scan_item_results i WHERE i.job_id=m.job_id
+               AND COALESCE(i.document_id,i.reused_document_id)=m.document_id
+               AND (i.target_key GLOB 'huaian_*' OR i.target_key GLOB 'suqian_*'))
+           ORDER BY m.document_id,m.object_key""", (job_id,)
+    ):
+        snap = snapshot_fields(item["raw_json"])
+        key = item["object_key"]
+        pdf = key == "pdf"
+        bound = (snap["snapshot_status"] == "available"
+                 and item["snapshot_id"] == item["doc_snapshot_id"]
+                 and item["captured_at"] == item["doc_captured_at"]
+                 and item["snapshot_hash"] == snap["snapshot_sha256"]
+                 and item["captured_at"] <= item["checked_at"] <= now
+                 and (pdf or (key.startswith("att:") and bool(item["target"]))))
+        try:
+            passed = json.loads(item["rule_codes_json"])
+        except (TypeError, ValueError):
+            passed = []
+        allowed = {f"PDF-{n:03d}" for n in range(1, 8)} if pdf else {"ATT-001", "ATT-002"}
+        verified = []
+        if (bound and item["status"] == "ok" and isinstance(passed, list)
+                and re.fullmatch("[a-f0-9]{64}", item["content_hash"])):
+            verified = sorted({code for code in passed if isinstance(code, str) and code in allowed})
+        state = "仅列明项目已核" if verified else ("待核" if bound else "未判定")
+        explanation = "仅代表列明规则，不代表全文或附件名称与内容一致。"
+        if not bound:
+            explanation = "核验记录与任务快照未能对应，请重新核查。"
+        elif not verified:
+            explanation = "未取得可用通过证据，须核实原件并查看对应问题或补证。"
+        checks.append(dict(
+            document_id=item["document_id"], title=snap["title"], source_site=snap["source_site"],
+            url=snap["url"] if bound else "", snapshot_sha256=snap["snapshot_sha256"] or "",
+            rule_code="JS-DOC-TRACE", label="PDF 核验" if pdf else "附件核验", status=state,
+            evidence=f"对象 {key}；处理状态 {item['status']}；核实通过：{'、'.join(verified) or '无'}",
+            advice=explanation, reference_url="", target_url=(item["target"] or "") if bound else "",
+            checked_at=item["checked_at"], content_hash=item["content_hash"] if bound else "",
+        ))
+    # Only the OCR queue receipt is scoped to this task, not a particular set of PDF bytes.
+    # Do not use the current policy_documents.ocr_text or queue success as proof of a text match.
+    for item in conn.execute(
+        """SELECT q.id,q.document_id,q.requested_at,q.status,q.pages_processed,q.pages_total,s.raw_json
+           FROM ocr_queue q JOIN scan_jobs j ON j.id=q.job_id
+           JOIN document_snapshots s ON s.document_id=q.document_id AND s.job_id=q.job_id
+           WHERE q.job_id=? AND j.deleted_at IS NULL AND EXISTS (
+               SELECT 1 FROM scan_item_results i WHERE i.job_id=q.job_id
+               AND COALESCE(i.document_id,i.reused_document_id)=q.document_id
+               AND (i.target_key GLOB 'huaian_*' OR i.target_key GLOB 'suqian_*'))
+           ORDER BY q.document_id,q.id""", (job_id,)
+    ):
+        snap = snapshot_fields(item["raw_json"])
+        checks.append(dict(
+            document_id=item["document_id"], title=snap["title"], source_site=snap["source_site"],
+            url=snap["url"], snapshot_sha256=snap["snapshot_sha256"] or "", rule_code="JS-OCR-TRACE",
+            label="OCR 队列", status="仅队列记录" if item["status"] == "ok" else "待核",
+            evidence=(f"队列 #{item['id']}：{item['status']}；处理页数 {item['pages_processed']}/{item['pages_total']}"),
+            advice="记录时间为提交时间；队列状态不代表 PDF 识别文本及内容已核实。",
+            reference_url="", target_url="", checked_at=item["requested_at"], content_hash="",
+        ))
+    return checks

@@ -173,6 +173,16 @@ def test_pdf_attachment_status_and_ocr_queue_read_back_without_ocr_worker(delive
     ident = client.post(enqueue, json={"job_id":job}).json()["item_id"]
     row, = client.get("/api/ocr-queue").json()
     assert row["document_id"] == did and row["status"] == "pending" and row["id"] == ident
+    ledger = download(client, job)["专项核验"]
+    assert {r[3] for r in list(ledger.values)[1:]} == {"PDF 核验", "附件核验", "OCR 队列"}
+    assert all(r[4] == "待核" for r in list(ledger.values)[1:] if r[3] in {"PDF 核验", "OCR 队列"})
+    assert all(r[8].hyperlink is None for r in list(ledger.rows)[1:])
+    assert "附件/PDF/OCR 记录待核" in download(client, job, True)["核查范围"]["E2"].value
+    with db.connect() as conn:
+        conn.execute("UPDATE m3_scoped_checks SET snapshot_hash='invalid', status='ok' WHERE job_id=?", (job,))
+    changed = download(client, job)["专项核验"]
+    assert all(r[4] == "未判定" for r in list(changed.values)[1:] if r[3] in {"PDF 核验", "附件核验"})
+    assert all(r[9] is None for r in list(changed.values)[1:])
 
 
 def test_unmapped_inventory_key_stays_traceable_without_a_fake_link(delivery):

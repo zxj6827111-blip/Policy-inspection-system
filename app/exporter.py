@@ -21,7 +21,7 @@ from app.config import EXPORT_DIR, SCAN_TARGETS, ensure_directories, resolve_tar
 from app.db import Database
 from app.rules import DOC_NUMBER_RE, WorkdayCalendar, normalize_document_number
 from app.findings_model import EFFECTIVE_FINDING_SQL, is_customer_formal_problem
-from app.regional_targets import regional_targets
+from app.regional_targets import regional_checks, regional_targets
 from app.task_snapshot import (
     UNKNOWN, finding_rows, regional_link_reviews, regional_policy_checks, snapshot_fields,
 )
@@ -30,7 +30,7 @@ from app.task_snapshot import (
 HEAD_FILL = PatternFill("solid", fgColor="1F4E78")
 ALERT_FILL = PatternFill("solid", fgColor="FCE4D6")
 LARGE_SHEET_ROW_THRESHOLD = 5_000
-EXPORT_CACHE_VERSION = 7
+EXPORT_CACHE_VERSION = 8
 
 _WORKDAY_CALENDAR = WorkdayCalendar(provider=is_workday)
 _FALLBACK_WORKDAY_CALENDAR = WorkdayCalendar()
@@ -157,7 +157,7 @@ def _write_sheet(workbook: Workbook, name: str, headers: list[str], rows: list[t
             for cell in row:
                 if (isinstance(cell.value, str) and cell.value.startswith(("http://", "https://"))
                         and "未映射（库存编号：" not in cell.value
-                        and (name not in {"关联待核", "关联核查"} or cell.column == len(headers))):
+                        and (name not in {"关联待核", "关联核查", "专项核验"} or cell.column == len(headers))):
                     cell.hyperlink = cell.value
                     cell.style = "Hyperlink"
                 if alert_sheet:
@@ -287,7 +287,8 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
         )
         link_reviews = regional_link_reviews(conn, job_id)
         policy_checks = regional_policy_checks(conn, job_id) if not formal_only else []
-        targets = regional_targets(conn, job_id) if not formal_only else []
+        targets = regional_targets(conn, job_id)
+        checks = regional_checks(conn, job_id)
         pending_by_doc = Counter(link["document_id"] for link in link_reviews)
         for link in links:
             attach(link, documents.get(link["document_id"], unverified))
@@ -386,7 +387,7 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
 
         signature = _export_input_signature(
             job, scope=[{'formal_only': formal_only}], policy_checks=policy_checks, targets=targets,
-            findings=findings, documents=documents.values(), items=item_results,
+            findings=findings, documents=documents.values(), items=item_results, scoped_ledger=checks,
             actions=action_rows, regional_dates=regional_dates, links=links, link_reviews=link_reviews, transitions=closed_transitions, events=events,
             archive=archive_rows_raw, duplicates=duplicate_rows_raw, reconciliation=recon_rows_raw,
             reading=reading_rows_raw, media=media_rows_raw, interpretation=interp_rows_raw,
@@ -489,6 +490,10 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
         }
     )
     pending_by_source = Counter(documents[r["document_id"]]["source_site"] for r in link_reviews)
+    scoped_pending = Counter(r["source_site"] for r in checks if r["status"] in {"待核", "未判定"})
+    response_only = Counter(
+        r["source_site"] for r in targets if r["status"] in {"仅链接可达", "取得文件响应"}
+    )
     for entry in item_results:
         if not str(entry.get("target_key") or "").startswith(("huaian_", "suqian_")):
             continue
@@ -522,7 +527,12 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
                 label += f"；关联链接待核 {pending_by_source[source]} 项"
             if pending_findings[source]:
                 label += f"；问题线索待复核 {pending_findings[source]} 项"
+            if response_only[source]:
+                label += f"；取得关联响应 {response_only[source]} 项（不代表全文核实）"
+            if scoped_pending[source]:
+                label += f"；附件/PDF/OCR 记录待核 {scoped_pending[source]} 项"
             if (counts["review"] or pending_by_source[source] or pending_findings[source]
+                    or response_only[source] or scoped_pending[source]
                     or source_remaining or coverage_label != "完整") and (
                 source_categories == [("无已发现问题", 0)]
             ):
@@ -588,6 +598,16 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
               r["target_url"], r["evidence"], r["advice"], r["checked_at"], r["snapshot_sha256"], r["url"])
              for r in targets],
         )
+
+        if checks:
+            _write_sheet(
+                workbook, "专项核验",
+                ["任务ID", "文件ID", "文件标题", "类别", "核验状态", "检查依据", "核验范围", "核验或提交时间",
+                 "目标地址（仅文本）", "本次内容SHA256", "快照SHA256", "原页链接"],
+                [(job_id, r["document_id"], r["title"], r["label"], r["status"], r["evidence"], r["advice"],
+                  r["checked_at"], r["target_url"], r["content_hash"], r["snapshot_sha256"], r["url"])
+                 for r in checks],
+            )
 
     date_rows = [(f["source_site"] or f["district"] or UNKNOWN, f["district"], f["source_id"], f["title"], _excel_date(f["authored_date"]),
                   _excel_date(f["published_date"]), _workday_count(f["detail"]),
