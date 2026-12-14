@@ -329,6 +329,19 @@ def _emit_findings(
         "attachment_id": attachment_id, "source_type": source, "source_url": url,
         "content_hash": content_hash, "snapshot_sha256": hashlib.sha256(scope.raw.encode()).hexdigest(),
     }
+    # Retiring the old over-broad ATT-003 pass on a byte-identical replay
+    # must not invalidate an already signed ATT-001/002 for that same proof.
+    checked_at = now
+    if attachment_id is not None and status == "ok" and passed == ["ATT-001", "ATT-002"]:
+        previous = conn.execute(
+            """SELECT checked_at,rule_codes_json FROM m3_scoped_checks
+               WHERE job_id=? AND document_id=? AND object_key=? AND snapshot_id=?
+                 AND captured_at=? AND snapshot_hash=? AND content_hash=? AND status='ok'""",
+            (scope.job_id, scope.document_id, object_key, scope.snapshot_id, scope.captured_at,
+             metadata["snapshot_sha256"], content_hash),
+        ).fetchone()
+        if previous and previous["rule_codes_json"] == json.dumps([*passed, "ATT-003"]):
+            checked_at = previous["checked_at"]
     # This is the per-run evidence, not the mutable document/attachment display cache.
     conn.execute(
         """INSERT INTO m3_scoped_checks(job_id,document_id,snapshot_id,captured_at,
@@ -341,7 +354,7 @@ def _emit_findings(
               OR captured_at<>excluded.captured_at OR content_hash<>excluded.content_hash
               OR status<>excluded.status OR rule_codes_json<>excluded.rule_codes_json""",
         (scope.job_id, scope.document_id, scope.snapshot_id, scope.captured_at,
-         metadata["snapshot_sha256"], object_key, content_hash, now, status, json.dumps(passed)),
+         metadata["snapshot_sha256"], object_key, content_hash, checked_at, status, json.dumps(passed)),
     )
     changed = False
     raw = json.loads(scope.raw)

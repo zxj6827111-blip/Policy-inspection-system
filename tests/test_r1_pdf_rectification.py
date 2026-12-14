@@ -491,3 +491,32 @@ def test_signed_pdf_keeps_other_rules_and_reopens_on_lost_evidence(db, monkeypat
     assert rows(db, query) == [{"rule_code": "ATT-001"}]
     pdf(db, fresh)
     assert rows(db, query) == [{"rule_code": "ATT-001"}, {"rule_code": "PDF-001"}]
+
+
+def test_narrowing_legacy_attachment_proof_preserves_only_same_signed_bytes(db):
+    from app.findings_model import OPEN_PROBLEM_RULE
+
+    old = scan(db)
+    attachment = attach(db, old)
+    finding_id = rows(db, "SELECT id FROM rule_findings")[0]["id"]
+    task = rechecking(db, old, "ATT-001", finding_id)
+    fresh = scan(db)
+    data = _valid_png()
+    attach(db, fresh, payload=data, attachment_id=attachment.attachment_id)
+    with db.connect() as conn:
+        # A previous M3 release populated all three codes from a matching header.
+        conn.execute("UPDATE m3_scoped_checks SET rule_codes_json=? WHERE job_id=?",
+                     (json.dumps(["ATT-001", "ATT-002", "ATT-003"]), fresh["job_id"]))
+    original = get_task(db, task)["after_evidence_template"]
+    approval(db, task, [original])
+    transition_status(db, task, "signoff", actor="admin")
+    query = f"SELECT f.id FROM rule_findings f WHERE {OPEN_PROBLEM_RULE}"
+    assert not rows(db, query)
+    attach(db, fresh, payload=data, attachment_id=attachment.attachment_id)
+    check = rows(db, "SELECT * FROM m3_scoped_checks WHERE job_id=?", fresh["job_id"])[0]
+    assert check["checked_at"] == original["checked_at"]
+    assert json.loads(check["rule_codes_json"]) == ["ATT-001", "ATT-002"]
+    assert not rows(db, query)
+    result = attach(db, fresh, payload=data[:8], attachment_id=attachment.attachment_id)
+    assert result.status == "review_required"
+    assert rows(db, query) == [{"id": finding_id}]
