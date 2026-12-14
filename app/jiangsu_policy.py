@@ -60,7 +60,18 @@ def signature_dates(text: str, issuing_agency: str = "") -> list[date]:
     for i, line in enumerate(lines):
         joint = bool(institution and line.endswith(institution)
                      and signatory.fullmatch(line[:-len(institution)].rstrip("、")))
-        if not (line == institution or signatory.fullmatch(line) or joint):
+        role = re.fullmatch(r"(?:市长|县长|区长):?[\u4e00-\u9fff·]{2,9}", line)
+        # A correctly formatted signature on a quoted letter is not the issuer of this file.
+        # For a disclosed agency require its own name (including genuine joint signatures),
+        # an unambiguous 市政府 abbreviation or a named mayor signing a government order.
+        owner = institution.replace("人民政府", "政府")
+        matched = bool(institution and line.replace("人民政府", "政府") == owner)
+        if not (matched or role or joint or (not institution and signatory.fullmatch(line))):
+            continue
+        lead = "".join(lines[max(0, i - 2):i])
+        if re.search(r"(?:抄送|报送|原文如下|原文摘录|历史来函|原文落款|引用原文|落款示例|来函摘录)[:：]?$", lead):
+            continue
+        if i and re.fullmatch(r"(?:附件|附录|附表)(?:[一二三四五六七八九十0-9]+)?[:：]?", lines[i - 1]):
             continue
         if line.startswith(("根据", "引用", "附件", "转发", "原文", "参见", "抄送", "报送", "原发文机关")):
             continue
@@ -69,6 +80,8 @@ def signature_dates(text: str, issuing_agency: str = "") -> list[date]:
             candidate = "".join(lines[i + 1:n + 1])
             if len(candidate) > 14:
                 break
+            if n + 1 < len(lines) and re.search(r"月\d$", candidate) and re.fullmatch(r"\d日", lines[n + 1]):
+                continue
             stamp = _date(candidate)
             if stamp:
                 if stamp not in found:

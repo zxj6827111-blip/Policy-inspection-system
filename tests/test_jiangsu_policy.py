@@ -298,3 +298,22 @@ def test_isolated_ha_simulated_review_and_download(tmp_path, monkeypatch):
 def test_suqian_complete_citation_identity_and_present_use(text, has_hit):
     r = sample(SQ, page_document_number="宿政发〔2026〕33号", body_text=text)
     assert codes(r) == (["JS-LIFE-002"] if has_hit else [])
+
+
+@pytest.mark.parametrize("body", [
+    "附件：历史来函\n南京市人民政府\n2019年1月5日",
+    "抄送：\n淮安市人民政府\n2019年1月5日",
+    "附件1\n淮安市人民政府\n2019年1月5日",
+    "引用原文：\n淮安市人民政府\n2019年1月5日",
+    "《某文件》实施后请参照。\n淮政发〔2013〕170号",
+    "来函：\n文号：淮政发〔2013〕170号",
+])
+def test_cited_signature_and_number_do_not_change_this_document_identity(body):
+    authored = regional_signature_date(body, "淮安市人民政府")
+    assert authored is None
+    fs = inspect(sample(body_text=body, authored_date=authored))
+    assert not fs and fs.outcomes["DOC-001"] == fs.outcomes["DOC-002"] == "insufficient"
+
+
+def test_split_day_does_not_stop_at_the_first_digit():
+    assert regional_signature_date("淮安市人民政府\n2025年8月2\n6日", "淮安市人民政府") == date(2025, 8, 26)

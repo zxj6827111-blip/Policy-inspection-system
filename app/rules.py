@@ -88,6 +88,8 @@ def _reference_line(lines: list[str], index: int, candidate: str, labeled: bool)
     if _REFERENCE_PREFIX.match(compact) or compact.startswith(("（", "(")):
         return True
     previous = re.sub(r"\s+", "", lines[index - 1]) if index else ""
+    if re.search(r"(?:参照|参考|附件|抄送|原文|来函|引用|根据|依据)[:：。.、]?$", previous):
+        return True
     if not labeled and _REFERENCE_LEAD.search(previous):
         return True
     if not labeled and index + 1 < len(lines):
