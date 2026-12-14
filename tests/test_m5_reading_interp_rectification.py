@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from app.db import Database
+from app.db import Database, utc_now
 
 
 # ---------- DB / App fixtures ----------
@@ -544,6 +544,8 @@ def _new_issuer_proof(db, doc_id, task_id):
         issuing_agency=issuer, body_text=issuer, source_site="putuo",
     ), [])
     assert linked == doc_id
+    db.update_job(job_id, status="completed", coverage_status="complete",
+                  completion_kind="full", finished_at=utc_now())
     template = get_task(db, task_id)["after_evidence_template"]
     return [{**template, "excerpt": issuer}]
 

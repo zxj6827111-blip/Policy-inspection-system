@@ -591,7 +591,8 @@ def _rect_after_proof(db: Database, task_id: int) -> list[dict]:
     )
     job_id = db.create_job(["普陀区"], "full", {})
     Repository(db).save_record(job_id, record, evaluate_record(record, [], _CALENDAR))
-    db.update_job(job_id, status="completed")
+    db.update_job(job_id, status="completed", coverage_status="complete",
+                  completion_kind="full", finished_at=utc_now())
     template = get_task(db, task_id)["after_evidence_template"]
     return [{**template, "excerpt": number}]
 

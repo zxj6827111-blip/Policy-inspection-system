@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.db import Database
+from app.db import Database, utc_now
 from app.domain import PolicyRecord, RelatedLink
 from app.pdf_service import process_attachment, process_document_pdf
 from app.rectification import (
@@ -27,8 +27,8 @@ def db(tmp_path):
     return db
 
 
-def scan(db, slug="a", body=NUMBER, *, check=False):
-    job_id = db.create_job(["普陀区"], "full", {})
+def scan(db, slug="a", body=NUMBER, *, check=False, mode="full", kind=None):
+    job_id = db.create_job(["普陀区"], mode, {})
     record = PolicyRecord(
         district="普陀区", source_site="putuo", title="政策文件", url=URL + slug,
         body_text=body, page_document_number=NUMBER,
@@ -36,7 +36,8 @@ def scan(db, slug="a", body=NUMBER, *, check=False):
     )
     findings = evaluate_record(record, [], None) if check else []
     doc_id = Repository(db).save_record(job_id, record, findings)
-    db.update_job(job_id, status="completed")
+    db.update_job(job_id, status="completed", coverage_status="complete",
+                  completion_kind=kind or mode, finished_at=utc_now())
     with db.connect() as conn:
         sid = conn.execute("SELECT id FROM document_snapshots WHERE job_id=?", (job_id,)).fetchone()[0]
     return {"document_id": doc_id, "job_id": job_id, "snapshot_id": sid}
@@ -282,3 +283,202 @@ def test_legacy_passed_without_proof_cannot_signoff_or_change_history(db):
         conn.execute("UPDATE document_snapshots SET source_snapshot_id=? WHERE id=?",
                      (a["snapshot_id"], current["snapshot_id"]))
     assert get_task(db, task)["after_evidence_template"] is None
+
+
+def linked_recheck(db):
+    old = scan(db, body="普府〔2024〕12号", check=True)
+    fid = rows(db, "SELECT id FROM rule_findings WHERE rule_code='DOC-001'")[0]["id"]
+    return rechecking(db, old, finding=fid)
+
+
+@pytest.mark.parametrize("change", [
+    {"status": status} for status in (
+        "pending", "running", "paused", "cooling", "stopped", "cancelled", "failed", "partial",
+    )
+] + [
+    {"coverage_status": "partial"}, {"coverage_status": "not_started"},
+    {"completion_kind": "limit"}, {"completion_kind": "incremental"},
+    {"finished_at": None},
+])
+def test_incomplete_or_failed_recheck_never_supplies_proof(db, change):
+    task = linked_recheck(db)
+    scan(db, check=True)  # Older green result must not be used to mask the latest failure.
+    latest = scan(db, check=True)
+    template = get_task(db, task)["after_evidence_template"]
+    assert template["observation"] == "pass"
+    before = get_status_history(db, task)
+    db.update_job(latest["job_id"], **change)
+    assert get_task(db, task)["after_evidence_template"] is None
+    with pytest.raises(ValueError, match="RECT-003"):
+        approval(db, task, [{**template, "excerpt": NUMBER}])
+    assert get_status_history(db, task) == before
+    assert get_task(db, task)["status"] == "rechecking"
+
+
+@pytest.mark.parametrize("mode,kind", [
+    ("full", "full"), ("full", "full_reconcile"), ("incremental", "incremental"),
+])
+def test_real_recheck_completed_then_revalidate_at_signoff(db, mode, kind):
+    task = linked_recheck(db)
+    latest = scan(db, check=True, mode=mode, kind=kind)
+    template = get_task(db, task)["after_evidence_template"]
+    approval(db, task, [{**template, "excerpt": NUMBER}])
+    db.update_job(latest["job_id"], status="failed")
+    with pytest.raises(ValueError, match="RECT-003"):
+        transition_status(db, task, "signoff", actor="admin")
+    assert get_task(db, task)["status"] == "passed"
+    db.update_job(latest["job_id"], status="completed")
+    transition_status(db, task, "signoff", actor="admin")
+    assert get_task(db, task)["status"] == "signoff"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("rule_version", "0.9.0"), ("snapshot_hash", ""), ("snapshot_hash", "bad-hash"),
+    ("site_scope", "wrong"), ("observed_at", "2014-01-01T00:00:00Z"),
+    ("outcome", "insufficient"), ("outcome", "not_run"), ("outcome", "collection_error"),
+    ("outcome", "not_applicable"),
+])
+def test_mismatched_or_insufficient_observation_cannot_close(db, field, value):
+    task = linked_recheck(db)
+    fresh = scan(db, check=True)
+    template = get_task(db, task)["after_evidence_template"]
+    with db.connect() as conn:
+        conn.execute(f"UPDATE rule_observations SET {field}=? WHERE job_id=? AND rule_code='DOC-001'",
+                     (value, fresh["job_id"]))
+    with pytest.raises(ValueError, match="RECT-003"):
+        approval(db, task, [{**template, "excerpt": NUMBER}])
+    assert get_task(db, task)["status"] == "rechecking"
+
+
+def _issuer_scan(db, code, *, before=False, machine_issue=False):
+    from app.domain import Finding
+
+    job = db.create_job(["普陀区"], "full", {})
+    record = PolicyRecord(
+        district="普陀区", source_site="putuo", title="测试文件", url=URL + "issuer",
+        issuing_agency="原机关" if before else "新机关",
+    )
+    findings = [Finding(code, "机关", "high", "pending", "机关不匹配")] if machine_issue else []
+    did = Repository(db).save_record(job, record, findings)
+    db.update_job(job, status="completed", coverage_status="complete",
+                  completion_kind="full", finished_at=utc_now())
+    return {"document_id": did, "job_id": job}
+
+
+@pytest.mark.parametrize("code", ["ORG-001", "AGENCY-001"])
+@pytest.mark.parametrize("missing", [True, False])
+def test_linked_issuer_not_run_or_missing_never_becomes_manual(db, code, missing):
+    old = _issuer_scan(db, code, before=True, machine_issue=True)
+    fid = rows(db, "SELECT id FROM rule_findings WHERE rule_code=?", code)[0]["id"]
+    linked = rechecking(db, old, code, fid)
+    unlinked = rechecking(db, old, code)
+    latest = _issuer_scan(db, code)
+    with db.connect() as conn:
+        if missing:
+            conn.execute("DELETE FROM rule_observations WHERE job_id=? AND rule_code=?",
+                         (latest["job_id"], code))
+        sid = conn.execute("SELECT id FROM document_snapshots WHERE job_id=?", (latest["job_id"],)).fetchone()[0]
+    for task, finding in ((linked, fid), (unlinked, None)):
+        assert get_task(db, task)["after_evidence_template"] is None
+        supplied = {"task_id": task, "finding_id": finding, "document_id": old["document_id"],
+                    "snapshot_id": sid, "rule_code": code, "verification_mode": "manual_issuer",
+                    "excerpt": "新机关"}
+        with pytest.raises(ValueError, match="RECT-003"):
+            approval(db, task, [supplied])
+        assert get_task(db, task)["status"] == "rechecking"
+
+
+def test_genuine_manual_issuer_requires_explicit_mode_full_excerpt_and_justification(db):
+    old = _issuer_scan(db, "ORG-001", before=True)
+    task = rechecking(db, old, "ORG-001")
+    assert get_task(db, task)["after_evidence_template"] is None
+    _issuer_scan(db, "ORG-001")
+    template = get_task(db, task)["after_evidence_template"]
+    assert template["verification_mode"] == "manual_issuer" and template["observation"] == "not_run"
+    proof = {**template, "excerpt": "新机关"}
+    for bad in ({k: v for k, v in proof.items() if k != "verification_mode"},
+                {**proof, "excerpt": "原机关"}, {**proof, "excerpt": "新"}):
+        with pytest.raises(ValueError, match="RECT-003"):
+            approval(db, task, [bad])
+    with pytest.raises(ValueError, match="核验依据"):
+        transition_status(db, task, "passed", after_evidence=[proof], actor="reviewer")
+    transition_status(db, task, "passed", after_evidence=[proof], actor="reviewer", reason="核对页面所列发文机关")
+    transition_status(db, task, "signoff", actor="admin")
+    assert get_task(db, task)["status"] == "signoff"
+    assert json.loads(get_status_history(db, task)[-1]["evidence_json"])["verified_after"] == [proof]
+
+
+@pytest.mark.parametrize("invalidate", ["reopened", "deleted", "invalid_check", "failed", "recurrence"])
+def test_signed_specialist_filters_only_exact_original_and_reopens(db, invalidate):
+    from app.findings_model import OPEN_PROBLEM_RULE
+
+    old = scan(db)
+    first = attach(db, old)
+    attach(db, old, "a2.png")
+    pdf(db, old)
+    ids = [r["id"] for r in rows(db, "SELECT id FROM rule_findings ORDER BY id")]
+    task = rechecking(db, old, "ATT-001", ids[0])
+    fresh = scan(db)
+    data = b"\x89PNG\r\n\x1a\n" + b"0" * 30
+    attach(db, fresh, payload=data, attachment_id=first.attachment_id)
+    template = get_task(db, task)["after_evidence_template"]
+
+    def globally_open():
+        return [r["id"] for r in rows(
+            db, f"SELECT f.id FROM rule_findings f WHERE {OPEN_PROBLEM_RULE} ORDER BY f.id",
+        )]
+
+    approval(db, task, [template])
+    assert globally_open() == ids
+    transition_status(db, task, "signoff", actor="admin")
+    assert globally_open() == ids[1:]  # second URL and the PDF remain separate
+    assert db.get_job(old["job_id"])["finding_count"] == 3
+    assert not rows(db, "SELECT id FROM rule_findings WHERE is_current=0")
+    if invalidate == "reopened":
+        transition_status(db, task, "reopened", actor="admin")
+    elif invalidate == "deleted":
+        db.delete_job(fresh["job_id"], "admin")
+    elif invalidate == "invalid_check":
+        with db.connect() as conn:
+            conn.execute("UPDATE m3_scoped_checks SET content_hash='changed' WHERE job_id=?",
+                         (fresh["job_id"],))
+    elif invalidate == "failed":
+        db.update_job(fresh["job_id"], status="failed")
+    else:
+        later = scan(db)
+        attach(db, later, attachment_id=first.attachment_id)
+        assert globally_open() == [*ids[1:], ids[-1] + 1]
+        return
+    assert globally_open() == ids
+
+
+def test_changed_snapshot_after_rule_pass_does_not_become_proof(db):
+    task = linked_recheck(db)
+    fresh = scan(db, check=True)
+    with db.connect() as conn:
+        conn.execute("UPDATE document_snapshots SET raw_json=json_set(raw_json, '$.body_text', '已变更') WHERE id=?",
+                     (fresh["snapshot_id"],))
+    assert get_task(db, task)["after_evidence_template"] is None
+
+
+def test_signed_pdf_keeps_other_rules_and_reopens_on_lost_evidence(db, monkeypatch):
+    from app.findings_model import OPEN_PROBLEM_RULE
+    from app.pdf import PdfExtractionResult
+
+    old = scan(db)
+    pdf(db, old)
+    attach(db, old)
+    fid = rows(db, "SELECT id FROM rule_findings WHERE rule_code='PDF-001'")[0]["id"]
+    task = rechecking(db, old, "PDF-001", fid)
+    fresh = scan(db)
+    with monkeypatch.context() as patch:
+        patch.setattr("app.pdf_service.detect_pdf_integrity", lambda _: "ok")
+        patch.setattr("app.pdf_service.extract_pdf_text",
+                      lambda _: PdfExtractionResult([], 1, "有效的正文", {}))
+        process_document_pdf(db, **fresh, pdf_payload=b"updated", run_compare=False, run_ocr=False)
+    approval(db, task, [get_task(db, task)["after_evidence_template"]])
+    transition_status(db, task, "signoff", actor="admin")
+    query = f"SELECT f.rule_code FROM rule_findings f WHERE {OPEN_PROBLEM_RULE} ORDER BY f.id"
+    assert rows(db, query) == [{"rule_code": "ATT-001"}]
+    pdf(db, fresh)
+    assert rows(db, query) == [{"rule_code": "ATT-001"}, {"rule_code": "PDF-001"}]

@@ -198,12 +198,12 @@ def transition_status(
             if to_status in {"passed", "signoff"}:
                 if not actor.strip():
                     raise ValueError("复查通过与销号须记录操作人")
-                if (to_status == "passed" and not reason.strip()
-                        and not proof[0].get("object_key") and not proof[0].get("observation")):
+                manual_issuer = proof[0].get("verification_mode") == "manual_issuer"
+                if to_status == "passed" and manual_issuer and not reason.strip():
                     raise ValueError("人工复查须记录核验依据")
                 if to_status == "signoff":
                     accepted = conn.execute(
-                        """SELECT evidence_json FROM rectification_status_history
+                        """SELECT evidence_json,actor,reason FROM rectification_status_history
                            WHERE task_id=? AND to_status='passed' ORDER BY id DESC LIMIT 1""",
                         (task_id,),
                     ).fetchone()
@@ -211,7 +211,8 @@ def transition_status(
                         audit = json.loads(accepted["evidence_json"]) if accepted else {}
                     except (ValueError, TypeError):
                         audit = {}
-                    if proof != existing or not isinstance(audit, dict) or audit.get("verified_after") != proof:
+                    if (proof != existing or not isinstance(audit, dict) or audit.get("verified_after") != proof
+                            or not accepted["actor"].strip() or (manual_issuer and not accepted["reason"].strip())):
                         raise ValueError(ERROR)
                 updates["after_evidence_json"] = json.dumps(proof, ensure_ascii=False)
 

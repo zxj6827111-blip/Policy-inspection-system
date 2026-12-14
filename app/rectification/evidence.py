@@ -9,6 +9,11 @@ from datetime import datetime
 from typing import Any
 
 from app.findings_model import EFFECTIVE_FINDING_SQL
+from app.migrations.m3 import M3_RULE_VERSIONS
+from app.rules import RULE_VERSIONS
+from app.signed_rectification import COMPLETED_JOB_SQL
+
+SPECIALIST_VERSIONS = {code: version for code, version, *_ in M3_RULE_VERSIONS}
 
 ERROR = "RECT-003：需提供本轮反馈后、同一问题的真实复查快照与原文；销号时证据须与通过时一致"
 
@@ -17,8 +22,7 @@ def _original(conn: sqlite3.Connection, task: dict) -> sqlite3.Row | None:
     if task.get("finding_id") is None:
         return None
     finding = conn.execute(
-        f"""SELECT f.*, s.raw_json AS original_snapshot FROM rule_findings f
-            LEFT JOIN finding_snapshots s ON s.finding_id=f.id
+        f"""SELECT f.* FROM rule_findings f
             WHERE f.id=? AND f.document_id=? AND f.rule_code=? AND {EFFECTIVE_FINDING_SQL}""",
         (task["finding_id"], task["document_id"], task["rule_code"]),
     ).fetchone()
@@ -47,20 +51,27 @@ def _fresh_snapshot(conn: sqlite3.Connection, task: dict, now: str) -> sqlite3.R
         if not row or row["to_status"] != "feedback_uploaded":
             return None
         feedback = row["created_at"]
+    # Check completion AFTER choosing the newest capture. A later failed or
+    # unfinished recheck must not silently resurrect an older positive result.
     row = conn.execute(
-        """SELECT s.* FROM document_snapshots s JOIN scan_jobs j ON j.id=s.job_id
-           WHERE s.document_id=? AND j.deleted_at IS NULL AND s.source_snapshot_id IS NULL
+        f"""SELECT s.*,tj.finished_at,{COMPLETED_JOB_SQL} AS is_complete
+           FROM document_snapshots s JOIN scan_jobs tj ON tj.id=s.job_id
+           WHERE s.document_id=? AND tj.deleted_at IS NULL
            ORDER BY s.captured_at DESC,s.id DESC LIMIT 1""",
         (task["document_id"],),
     ).fetchone()
-    if row and (datetime.fromisoformat(feedback)
-                < datetime.fromisoformat(row["captured_at"]) <= datetime.fromisoformat(now)):
+    if not row or not row["is_complete"] or row["source_snapshot_id"] is not None:
+        return None
+    if (datetime.fromisoformat(feedback) < datetime.fromisoformat(row["captured_at"])
+            <= datetime.fromisoformat(row["finished_at"]) <= datetime.fromisoformat(now)):
         return row
     return None
 
 
 def _object_key(task: dict, original: sqlite3.Row | None) -> str:
     if task["rule_code"].startswith("PDF-"):
+        if original and original["stable_key"] != f"{task['document_id']}:{task['rule_code']}":
+            raise ValueError(ERROR)
         return "pdf"
     if task["rule_code"].startswith("ATT-"):
         prefix = f"{task['document_id']}:{task['rule_code']}:att:"
@@ -75,7 +86,7 @@ def _proof_context(conn: sqlite3.Connection, task: dict, now: str) -> dict:
     original = _original(conn, task)
     snapshot = _fresh_snapshot(conn, task, now)
     if (not snapshot or not task["rule_code"].strip()
-            or (original and original["job_id"] == snapshot["job_id"])):
+            or (original and original["job_id"] >= snapshot["job_id"])):
         raise ValueError(ERROR)
     if any(isinstance(e, dict) and e.get("snapshot_id") == snapshot["id"]
            for e in json.loads(task["before_evidence_json"] or "[]")):
@@ -83,10 +94,12 @@ def _proof_context(conn: sqlite3.Connection, task: dict, now: str) -> dict:
     raw = json.loads(snapshot["raw_json"])
     if not isinstance(raw, dict):
         raise ValueError(ERROR)
-    if original and original["site_scope"] and original["site_scope"] != (
-            raw.get("source_site") or raw.get("district") or ""):
-        raise ValueError(ERROR)
     code = task["rule_code"]
+    site = raw.get("source_site") or raw.get("district") or ""
+    version = RULE_VERSIONS.get(code) or SPECIALIST_VERSIONS.get(code)
+    if (not version or not site or version != task["rule_version"]
+            or (original and (original["rule_version"] != version or original["site_scope"] != site))):
+        raise ValueError(ERROR)
     doc_id, job_id = task["document_id"], snapshot["job_id"]
     object_key = _object_key(task, original)
     digest = hashlib.sha256(snapshot["raw_json"].encode()).hexdigest()
@@ -94,6 +107,7 @@ def _proof_context(conn: sqlite3.Connection, task: dict, now: str) -> dict:
         "task_id": task["id"], "document_id": doc_id, "rule_code": code,
         "finding_id": task["finding_id"], "snapshot_id": snapshot["id"],
         "captured_at": snapshot["captured_at"], "job_id": job_id, "snapshot_sha256": digest,
+        "rule_version": version, "site_scope": site,
     }
     if object_key:
         check = conn.execute(
@@ -117,26 +131,27 @@ def _proof_context(conn: sqlite3.Connection, task: dict, now: str) -> dict:
         "SELECT * FROM rule_observations WHERE job_id=? AND document_id=? AND rule_code=?",
         (job_id, doc_id, code),
     ).fetchone()
-    if observation and observation["outcome"] == "not_run" and code.startswith(("ORG-", "AGENCY-")):
-        observation = None  # Manual verification against the actual, changed issuer field.
-    if not observation and code.startswith(("DOC-", "DATE-", "META-")):
-        raise ValueError(ERROR)  # Missing observation is not a validated rule pass.
-    if observation:
-        if observation["outcome"] != "pass":
+    if observation and (
+        observation["site_scope"] != site or observation["rule_version"] != version
+        or observation["snapshot_hash"] != digest
+        or not (datetime.fromisoformat(snapshot["captured_at"])
+                <= datetime.fromisoformat(observation["observed_at"])
+                <= datetime.fromisoformat(snapshot["finished_at"]))
+    ):
+        raise ValueError(ERROR)
+    outcome = observation["outcome"] if observation else "missing"
+    if outcome == "pass":
+        proof["observation"] = outcome
+    else:
+        # Explicitly manual issuer work only. A linked finding can never be
+        # converted into a manual exception when the engine did not run.
+        if (original or outcome not in {"not_run", "missing"} or not code.startswith(("ORG-", "AGENCY-"))
+                or conn.execute(
+                    f"""SELECT 1 FROM rule_findings f WHERE f.document_id=? AND f.rule_code=?
+                        AND {EFFECTIVE_FINDING_SQL} LIMIT 1""", (doc_id, code),
+                ).fetchone()):
             raise ValueError(ERROR)
-        if original and (original["rule_version"] != observation["rule_version"]
-                         or original["site_scope"] != observation["site_scope"]):
-            raise ValueError(ERROR)
-        proof["observation"] = "pass"
-    # A manual task without a machine verdict must still cite actual text; for
-    # linked findings require changed evidence from their immutable original.
-    baseline = {}
-    if not observation and original:
-        if not original["original_snapshot"]:
-            raise ValueError(ERROR)
-        baseline = json.loads(original["original_snapshot"])
-        if not isinstance(baseline, dict):
-            raise ValueError(ERROR)
+        proof.update(verification_mode="manual_issuer", observation=outcome)
     fields = ("body_text", "title", "issuing_agency", "page_document_number",
               "authored_date", "published_date", "disclosure_attribute", "topic_category")
     if code.startswith(("ORG-", "AGENCY-")):
@@ -145,8 +160,7 @@ def _proof_context(conn: sqlite3.Connection, task: dict, now: str) -> dict:
         fields = ("page_document_number",)
     elif code.startswith("DATE-"):
         fields = ("authored_date", "published_date")
-    texts = [raw[k] for k in fields if isinstance(raw.get(k), str) and raw[k].strip()
-             and raw[k] != baseline.get(k)]
+    texts = [raw[k] for k in fields if isinstance(raw.get(k), str) and raw[k].strip()]
     if not texts:
         raise ValueError(ERROR)
     return {"proof": proof, "fields": texts}
@@ -166,6 +180,9 @@ def verified_proof(conn: sqlite3.Connection, task: dict, evidence: Any, now: str
             for key in ("task_id", "document_id", "rule_code", "finding_id", "snapshot_id"):
                 if type(entry.get(key)) is not type(proof[key]) or entry.get(key) != proof[key]:
                     return []
+            if (proof.get("verification_mode") == "manual_issuer"
+                    and entry.get("verification_mode") != "manual_issuer"):
+                return []
             if any(entry.get(k, v) != v for k, v in proof.items()):
                 return []
             excerpt = entry.get("excerpt")
