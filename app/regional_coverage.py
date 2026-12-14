@@ -186,6 +186,8 @@ def summaries(selected, checks, targets):
                      if group else "本轮选样及未归档数不可还原")
         summary = (f"{selection}；正文未读或缺证 {missing} 件；关键字段未核 {undecided} 件；"
                    f"主附件要素已核 {primary} 件；附件待取证 {attachments} 项；解读未核 {interpretations} 项；关联未执行 {absent} 项")
+        if any("复用" in status(s) for s in group):
+            summary += "；复用件关联见原栏目，不重复计入本栏"
         result[source] = dict(source=source, selected=len(group) if group else None, archived=len(archived) if group else None,
                               unarchived=count, body_pending=missing, field_pending=undecided,
                               attachment_pending=attachments, main_verified=primary, interpretation_pending=interpretations,

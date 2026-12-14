@@ -51,7 +51,7 @@ def _date(value: str) -> date | None:
         return None
 
 
-PARSER_VERSION = "js-text-4.1"
+PARSER_VERSION = "js-text-4.2"
 CATALOG_VERSION = "js-dispositions-2026-12-14.1"
 CHINA = timezone(timedelta(hours=8))
 
@@ -76,22 +76,63 @@ def body_kind(r: PolicyRecord) -> str:
     anchors = {normalized(l.link_text) for l in r.related_links
                if l.source_page_url == r.url and l.link_text}
     residue = []
-    for line in r.body_text.splitlines():
+    saw_title = saw_image = saw_pointer = False
+    for line in re.split(r"[\r\n。；;！？!?]+", r.body_text):
         token = normalized(line)
-        if not token or token in anchors or token == title:
+        if not token:
             continue
-        if re.fullmatch(r"(?:附件(?:下载)?|下载|点击下载|关联阅读|政策解读|政策原文|打印|关闭|返回)[0-9一二三四五六七八九十、.:]*", token):
+        bare = token.strip("，。.,:、-")
+        if title and bare.startswith(title):
+            saw_title = True
+            bare = bare[len(title):].strip("，。.,:、-")
+        if not bare or token in anchors or bare in anchors:
             continue
-        if re.fullmatch(r"(?:正文|全文|详情|原文|具体内容|详细内容)?(?:请)?(?:详见|见|参见|查看)附件[。.]?", token):
+        # Unwrap an administrative footer only when it accounts for the entire line.
+        notice = (bare[1:-1].strip("。.") if (bare[0], bare[-1]) in
+                  {("(", ")"), ("【","】"), ("[","]")} else bare)
+        if re.fullmatch(r"(?:此页|本页|该页|此处|本件|此件|以下|本文件)?(?:无正文|暂无正文|无内容|无文本|"
+                        r"无正文内容|无实质内容|正文为空|正文略|(?:暂无|尚无|无)(?:政策)?解读(?:内容)?|(?:政策)?解读略|"
+                        r"略|留白|有删减|公开发布|主动公开|依申请公开|"
+                        r"不予公开|不公开|予以公开|公开印发|公开方式:主动公开|可公开)", notice):
+            saw_pointer = True
+            continue
+        if re.fullmatch(r"(?:本件|此件|该件|文件|材料|正文|全文|详情|原文|具体内容|详细内容|相关内容)?"
+                        r"(?:另附|附后|见后附|另行附上|以附件为准|另见附件|见下页|见附页|请见下方)", notice):
+            has_file = saw_pointer = True
+            continue
+        hint = re.sub(r"^(?:正文|全文|详情|原文|具体内容|详细内容|相关内容|(?:政策)?解读(?:内容)?):?", "", notice)
+        hint = re.sub(r"\((?:请)?(?:点击)?(?:查看|下载|打开|查阅|另附|附后)\)$", "", hint)
+        # Bare short text is not automatically an action prompt.
+        if not hint:
+            hint = notice
+        index = r"[0-9一二三四五六七八九十]*"
+        if re.fullmatch(r"(?:\[|【|\()?(?:图片|图像|图像正文|扫描件|图片正文|图像占位)" +
+                        r"[:_-]?" + index + r"(?:\]|】|\))?", hint):
+            saw_image = True
+            continue
+        if re.fullmatch(r"(?:请)?(?:点击)?(?:详见|见|参见|查看|下载|打开|查阅)?(?:以下|下方)?"
+                        r"(?:附件|文件下载|下载链接)" + index +
+                        r"(?:(?:请)?(?:点击)?(?:下载|查看|查阅)|:(?:正文|原文|全文|文件|扫描件)|"
+                        r"(?:详见|见|在)(?:下方|下文|下列|文末|文后))?", hint):
+            has_file = saw_pointer = True
+            continue
+        if re.fullmatch(r"(?:请)?(?:点击)?(?:下载|关联阅读|政策解读|政策原文|打印|关闭|返回)"
+                        r"[0-9一二三四五六七八九十、.:]*", hint):
+            saw_pointer = True
+            has_file |= "下载" in hint
+            continue
+        if re.fullmatch(r".{1,200}\.(?:pdf|docx?|xlsx?|ofd|jpe?g|png)", bare, re.I):
             has_file = True
             continue
-        if re.fullmatch(r"(?:\[?图片\]?|图像正文|扫描件|图片正文|图像占位)", token):
-            return "图像待识别"
-        if re.fullmatch(r".{1,200}\.(?:pdf|docx?|xlsx?|ofd|jpe?g|png)", token, re.I):
-            has_file = True
-            continue
-        if token.strip("，。.,:、-"):
-            residue.append(token)
+        residue.append(token)
+    if saw_pointer or saw_image:
+        # A title, number, issuer and signature cannot make a download cue into a paragraph.
+        scaffolding = {normalized(r.issuing_agency), normalized(r.page_document_number), title}
+        residue = [s for s in residue if s not in scaffolding and not _date(s) and not own_number(s)]
+    if saw_image and not residue:
+        return "图像待识别"
+    if not residue and saw_title and not has_file:
+        return "仅标题"
     if "".join(residue) == title and title:
         return "仅标题"
     if residue:
@@ -113,14 +154,21 @@ def signature_dates(text: str, issuing_agency: str = "", district: str = "") -> 
     dates = []
     order_scope = bool(civic and civic[1] + civic[2] + "人民政府令第" in compact(text)[:160])
     for i, line in enumerate(lines):
-        if re.match(r"^(?:附件|附录|附表)(?:[一二三四五六七八九十0-9]+)?(?:[:：]|$)", line):
+        if re.match(r"^(?:附件|附录|附表)(?:\(?[一二三四五六七八九十0-9]+|[:：]|$)", line):
             # A linked filename in an enclosure list is not an embedded annex body.
             if (re.search(r"\.(?:docx?|xlsx?|ofd|pdf|zip|rar)$", line, re.I)
                     or re.fullmatch(r"附件:.{2,90}(?:示意图|流程图)", line)
                     or (re.match(r"^附件:1[.、]", line) and "附件1" in lines[i+1:])):
                 continue
             break
-        if i and re.fullmatch(r"(?:[（(]?此件公开发布[)）]?|.*(?:原文如下|历史来函|来函摘录|原文摘录)[:：]?)", lines[i-1]):
+        if i and re.fullmatch(
+            r"(?:[（(]?此件公开发布[)）]?|.*(?:原(?:文|文件|通知|函|来函|决定|通告)|所附文件|转发材料|来函)"
+            r"(?:全文|正文|内容)?(?:如下|摘录|照录)[:：]?|历史来函[:：]?)", lines[i-1]
+        ):
+            break
+        if re.fullmatch(r"(?:起草说明|征求意见稿|原文摘编|来函原件|转载原文|历史文件|落款示例)[:：]?", line):
+            break
+        if re.search(r"(?:第三方意见|原文签署|原文件落款|示例签名|引用来函)[:：]?$", line):
             break
         if reject.match(line) or re.search(r"(?:抄送|报送|原文落款|引用原文|落款示例)[:：]?$", "".join(lines[max(0,i-2):i])):
             continue
@@ -292,44 +340,67 @@ def _orders(r: PolicyRecord, audit: Audit):
 _NEGATIVE = re.compile(
     r"废止|失效|失去效力|不再|原依据|原引用|原规定|取消|清理|修订|修正|修改|停止|替代|不得|不能|并非|未依据|非依据"
     r"|过去|原来|历史|原按|以往|此前|当时|曾经|曾按|曾依|曾根|曾适用|原系|曾是|原先|原有|举例|示例|培训|样例|附录|案例|彼时"
+    r"|旧文|摘录|摘引|原文|引文|原句|来函|原通知|删除|删去|删减|删掉|表述已|不得再|禁止|严禁|请勿|切勿|并未|"
+    r"(?:不|未|勿|莫|禁止|严禁)(?:再|曾|继续|直接)?(?:根据|依据|按照|依照|遵照|执行|沿用|适用)"
 )
 _ACTIVE = re.compile(r"(?:根据|依据|按照|依照|遵照|执行|沿用|适用)(?:《[^《》]{2,130}》)?[（(：:]?$")
 
 
-def _bound_action(text, title, number, action):
-    """Require local direction and full contiguous identity; don't infer merged/unlabelled rows."""
-    target = re.escape(_norm_num(title)) + r"》?\(?" + re.escape(number)
-    matches = list(re.finditer(target, text))
+def _bound_action(text, title, number, action, items=()):
+    """Only accept an explicit terminal predicate or a contiguous list of document rows.
+
+    The incoming NFKC text uses ASCII semicolons/colons. Reject an unknown row
+    between a heading and the candidate instead of carrying a previous verb
+    across a surviving column heading, annex boundary or narrative.
+    """
+    def pair(name, num):
+        label = re.escape(_norm_num(name))
+        return rf"(?:《{label}》|{label})\({re.escape(num)}\)"
+
+    matches = list(re.finditer(pair(title, number), text))
     if len(matches) != 1 or text.count(number) != 1:
         return False
     m = matches[0]
     left, right = text[:m.start()], text[m.end():]
-    line = re.split(r"[。！？；]", left)[-1] + "@" + re.split(r"[。！？；]", right)[0]
-    if re.search(r"(?:不得|不予|拟|建议|未予|暂缓|不再|暂不|不适用|不|撤销)(?:宣布失效|废止)", line):
+    before = re.split(r"[。；;!?！？]", left)[-1]
+    following = re.split(r"[。；;!?！？]", right, maxsplit=1)[0]
+    forbidden = (r"拟|提议|建议|研究是否|讨论|尚需|征求意见|草案|待审|待定|暂缓|暂不|不予|不得|不再|未予|"
+                 r"部分废止|部分条|个别条|条款|条文|第[一二三四五六七八九十百0-9]+条|部分内容|"
+                 r"不(?:宣布失效|废止)|取消废止|撤销废止|原计划|曾决定|有待")
+    if re.search(forbidden, before):
         return False
-    # A local object followed by a closing predicate (including the two-document SQ notice).
     if action == "宣布失效":
-        return bool(re.search(r"对《[^。；]{1,300}两份文件宣布失效", line) or
-                    re.search(r"^\)?(?:予以)?宣布失效", right))
-    if re.match(r"^\)?(?:同时|予以)?废止(?:[。；]|$)", right):
-        return "修改" not in line and "部分废止" not in line
-    heading = list(re.finditer(
-        r"(?:决定|规定|文件|通知|办法|附件\d*)?(?:予以|决定)?(?:废止|修改|修订|修正|撤销|失效|保留|继续有效|替代|延续)"
-        r"|附件[一二三四五六七八九十0-9]+(?!版)", left
-    ))
-    if not heading:
+        if following in {"宣布失效", "予以宣布失效"}:
+            return not re.search(r"修改|修订|仅", before)
+        # Both named documents and the closing predicate must be in this same sentence.
+        if len(items) != 2:
+            return False
+        return bool(re.search(r"对" + "和".join(pair(t,n) for _,n,t in items) + r"两份文件宣布失效$",
+                              before + m.group() + following))
+    if following in {"废止", "同时废止", "予以废止"}:
+        return not re.search(r"修改|修订|仅", before)
+    # For a heading-led list, a trailing qualifier on this row is not a
+    # whole-document disposition, even if the list itself says repeal.
+    serial = r"(?:\([一二三四五六七八九十0-9]+\)|[一二三四五六七八九十0-9]+[.、])"
+    if following and not re.match(serial + r"|附件\d+|本决定自", following) and not any(
+            following.startswith(_norm_num(name)+"(") or following.startswith("《"+_norm_num(name)+"》(")
+            for _, _, name in items):
         return False
-    mark = heading[-1]
-    last = mark.group()
-    if not last.endswith("废止") or re.search(r"(?:不|不得|暂缓|拟|未|建议|部分)$", left[:mark.start()]):
-        return False
-    remaining = left[mark.end():]
-    if not (last.endswith(("予以废止", "决定废止")) or
-            remaining.startswith(("的行政规范性文件", "下列", "清单", "文件目录", ":"))):
-        return False
-    # Do not cross a narrative paragraph, another annex or an unrelated table.
-    return not bool(re.search(r"[。；!?！？]|(?:继续执行|适用|保留|另见|引用|报送|附件|部分条款|另行处理)", remaining))
-
+    # Fold *only* already identifiable row shapes. A missing serial in another
+    # row cannot prove that row, but does not invalidate the other identities.
+    for _, _, name in items:
+        label = re.escape(_norm_num(name))
+        before = re.sub(rf"(?:《{label}》|{label})\([^():;。]{{1,32}}\)", "#", before)
+    section = r"(?:[一二三四五六七八九十]+、(?:行政规范性文件|政策文件)\(共\d+件\))"
+    header = (
+        r"(?:^|[:，,、)]|附件[一二三四五六七八九十0-9]+)"
+        r"(?:[\u4e00-\u9fff]{2,5}市人民政府|市(?:人民)?政府)?(?:现)?(?:决定)?"
+        r"(?:(?:对|将)(?:下列|以下|部分|\d+件)(?:市政府(?:办公室)?)?"
+        r"(?:行政规范性|政策|规范性)?文件(?:和政策文件)?(?:予以)?废止"
+        r"|(?:予以)?废止(?:(?:下列|以下)文件|的行政规范性文件|文件目录|清单)?)"
+        r":?"
+    )
+    return bool(re.search(header + rf"(?:{serial}|{section}|#)*$", before))
 
 def _lifecycle(r: PolicyRecord, audit: Audit, as_of: date):
     current = own_number(r.page_document_number)
@@ -380,7 +451,7 @@ def _lifecycle(r: PolicyRecord, audit: Audit, as_of: date):
                 # A current decision row must independently contain the title AND number.
                 # A truncated page or a similarly named notice must not inherit the registry as its own text.
                 confirmed = (issuer_matches(current) and actual_title == compact(catalog["title"])
-                             and _bound_action(text, title, number, action))
+                             and _bound_action(text, title, number, action, catalog["items"]))
                 audit.note("JS-LIFE-INDEX", "清单收录" if confirmed else "未判定", detail,
                            "仅核对处置清单，未对被列文件本身作出违规认定。" if confirmed
                            else "当前页证据不全，请核实原决定及附件，不作为命中。", ref,
@@ -413,8 +484,8 @@ def _lifecycle(r: PolicyRecord, audit: Audit, as_of: date):
             # including a later operative sentence after a historical quotation.
             snippets = []
             for m in re.finditer(re.escape(number), text):
-                left = re.split(r"[。！？；]", text[max(0, m.start() - 180):m.start()])[-1]
-                right = re.split(r"[。！？；]", text[m.end():m.end() + 130])[0]
+                left = re.split(r"[。！？；!?;]", text[max(0, m.start() - 180):m.start()])[-1]
+                right = re.split(r"[。！？；!?;]", text[m.end():m.end() + 130])[0]
                 snippet = left + number + right
                 stated_title = re.search(r"《([^《》]{2,130})》[(（]?$", left)
                 # A quoted title that contradicts the registered one is an identity ambiguity.
@@ -429,7 +500,8 @@ def _lifecycle(r: PolicyRecord, audit: Audit, as_of: date):
                 # is a different prefix even if a suffix says 仍有效. No substring matches.
                 active = _ACTIVE.search(left)
                 boundary = not left or left[-1] in "(（、:：,，》"
-                if (not _NEGATIVE.search(context)
+                quoted = bool(re.search(r'[“「『"](?:[^”」』"]*)$', left))
+                if (not quoted and not _NEGATIVE.search(context)
                         and (active or (boundary and re.match(r"^[)）]?(?:继续执行|仍有效|继续有效|仍适用)", right)))):
                     snippets.append(snippet)
             after = bool(current and r.authored_date and f"〔{r.authored_date.year}〕" in current

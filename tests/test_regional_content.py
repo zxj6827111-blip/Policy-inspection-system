@@ -223,3 +223,40 @@ def test_suqian_source_and_attachment_binding():
     link.url = "https://www.huaian.gov.cn/example/file.docx"
     keep(link, docx([record.page_document_number, TITLE, LINES[2], record.issuing_agency, LINES[4]]))
     assert content_evidence(record, link, reply(link))["status"] == "待核"
+
+
+@pytest.mark.parametrize("ext,pack", [("pdf",pdf), ("docx",docx)])
+@pytest.mark.parametrize("line,readable", [
+    ("正文见附件1。",False), ("附件（另附）。",False),
+    ("暂无解读。",False), ("请点击下载。此页无正文。",False),
+    ("详见附件。",False), ("此页无正文。",False), ("请点击下载。",False),
+    ("原文另附。",False), ("此件公开发布。",False), ("（此页无正文）",False),
+    ("附件下载（点击查看）。",False), ("正文：详见附件。",False), ("相关内容请见附件。",False),
+    ("同意该方案。",True), ("同意。",True), ("批复如下：同意，详见附件。",True),
+])
+def test_attachment_and_html_require_same_substantive_content(ext, pack, line, readable):
+    from app.jiangsu_policy import body_kind
+    record, link = article(ext)
+    data = pack([NUMBER, TITLE, line, AGENCY, "2026年6月15日"])
+    assert keep(link, data)
+    response = dict(reply(link), evidence="download_size=" + str(len(data)))
+    outcome = content_evidence(record, link, response)
+    assert (outcome["status"] == "已核对") == readable
+    assert bool(outcome["body_text"]) == readable
+    assert (body_kind(replace(record, body_text=line)) == "正文可读") == readable
+    html = "\n".join([NUMBER, TITLE, line, AGENCY, "2026年6月15日"])
+    assert (body_kind(replace(record, body_text=html)) == "正文可读") == readable
+
+
+async def test_interpretation_with_exact_subject_link_and_date_still_requires_content(page):
+    for body in ("详见附件。", "请点击下载。", "暂无解读。", "解读略。", "此页无正文。",
+                 "正文：详见附件。此件公开发布。", "的核心内容为规范测试业务。"):
+        record, link = article("html")
+        collector = HuaianCollector(None, None, SCAN_TARGETS["huaian_government"])
+        response = await page.goto(link.url)
+        text = f"《{TITLE}》（{NUMBER}）{body}"
+        await page.set_content(f'<h1>{link.link_text}</h1><div class="nr-time">发布日期：2026-06-16</div>'
+                               f'<div class="nr-zw"><p>{text}</p><a href="{ORIGINAL}">政策原文</a></div>')
+        result, _ = await collector._classify_rendered_page(page, link, [response])
+        check = content_evidence(record, link, result)
+        assert check["status"] == ("已核对" if body.startswith("的核心") else "待核"), (body, check)

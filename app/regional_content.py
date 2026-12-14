@@ -11,14 +11,14 @@ import io
 import json
 import re
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from typing import Any
 from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree as ET
 
 from app.domain import PolicyRecord, RelatedLink
-from app.jiangsu_policy import compact, own_number, regional, secondary_role
+from app.jiangsu_policy import body_kind, compact, own_number, regional, secondary_role
 from app.pdf.attachments import classify_attachment, detect_kind_from_filename
 
 MAX_ATTACHMENT = 8 * 1024 * 1024
@@ -268,7 +268,9 @@ def _main_file(record: PolicyRecord, link: RelatedLink, proof: _Capture, title: 
     # Require substantive text before an exact same-issuer signature; a table
     # containing references to the same number is not the original notice.
     if (issuer not in lines or any(own_number(s) for s in lines)
-            or not any(re.search(r"[\u4e00-\u9fff].*[。；！？]", s) for s in lines[:lines.index(issuer)])):
+            or not any(re.search(r"[\u4e00-\u9fff].*[。；！？;!?]", s)
+                       and body_kind(replace(record, body_text=s)) == "正文可读"
+                       for s in lines[:lines.index(issuer)])):
         return pending("文号与题名相符，但未核实独立正文和发文机关署名")
     return _reply("已核对", f"文件字节及结构、主文题名、文号 {number}、机构署名 {issuer} 和正文段落相符",
                   proof.digest, proof.text)
@@ -292,7 +294,7 @@ def _interpretation(record: PolicyRecord, link: RelatedLink, proof: _Capture,
     explanation = cited.sub("", text)
     if (not found or any(own_number(raw) != number for raw in found)
             or not re.search(r"[\u4e00-\u9fff]{4,}[^。；！？]*[。；！？]", explanation)
-            or "\ufffd" in text):
+            or body_kind(replace(record, body_text=explanation)) != "正文可读" or "\ufffd" in text):
         return pending("解读题名相符，未核实正文解读内容与紧邻题名的目标文号")
     stamps = set()
     for time in proof.dates:

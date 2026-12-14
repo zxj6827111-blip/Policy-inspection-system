@@ -208,3 +208,84 @@ async def test_main_attachment_anchors_are_independent_and_not_first_hit(tmp_pat
         scope = coverage.summaries(coverage.selections(c,job),regional_policy_checks(c,job),rows)[HA.label]
         assert scope["main_verified"] == (0 if different else 1)
         assert scope["body_pending"] == 1 and scope["pending"]
+
+
+@pytest.mark.parametrize("prefix", [
+    "拟对下列文件予以废止：", "现决定将下列文件中的个别条款予以废止：",
+    "废止下列文件：其他文件；本次尚需讨论的文件：", "建议对下列文件予以废止：",
+    "拟决定：一、对下列市政府行政规范性文件予以废止", "决定废止：另行研究对象：",
+    "决定废止：其他文件;其他栏目：", "决定废止：其他文件。其他栏目：",
+    "同意废止下列文件：其他文件\n二、仅作摘录的文件：","对下列文件中不再适用的部分予以废止：",
+    "第一批予以废止：甲。附件：", "予以废止：甲\n保留：", "对下列文件不予以废止：",
+])
+def test_ambiguous_whole_repeal_headings(prefix):
+    cat = REPEALS[1]
+    _, num, title = cat["items"][0]
+    doc = sample(title=cat["title"], page_document_number=cat["number"],
+                 body_text=f"{prefix}《{title}》（{num}）")
+    assert all(v["status"] != "清单收录" for v in run_checks(doc).rows)
+    actual = replace(doc, body_text=f"决定废止下列文件：《{title}》（{num}）。")
+    assert sum(v["status"]=="清单收录" for v in run_checks(actual).rows) == 1
+    assert all(v["status"] != "清单收录" for v in run_checks(replace(
+        actual, body_text=f"决定废止下列文件：《{title}》（{num}）的第四条。")).rows)
+
+
+@pytest.mark.parametrize("text", [
+    "测试标题\n附件下载（点击查看）", "测试标题\n附件1：正文", "附件见下方。", "测试标题\n测试标题",
+    "详见附件1。", "请点击附件下载。", "正文：详见附件。", "[图片1]",
+    "测试标题 点击下载", "全文：请见附件一。", "测试标题\n【图片2】", "正文：请下载附件。",
+])
+def test_unread_action_only_bodies(text):
+    doc = sample(body_text=text)
+    assert body_kind(doc) != "正文可读"
+    assert not {"JS-DATE-003", "JS-LIFE-002"}.intersection(run_checks(doc).outcomes)
+    for content in ["同意。","同意，详见附件1。","不同意。","测试标题 予以批准。"]:
+        assert body_kind(replace(doc, body_text=content)) == "正文可读"
+
+
+@pytest.mark.parametrize("text", [
+    "起草说明\n请核对第三方意见：\n市长：李测试\n2026年5月21日",
+    "附件一 旧文件\n淮安市人民政府\n2026年5月21日",
+    "转发某来函\n原文件如下：\n市长：李测试\n2026年5月21日",
+    "附件（2）关于转发的规定\n淮安市人民政府\n2026年5月21日",
+    "原通知全文如下：\n淮安市人民政府\n2026年5月21日",
+])
+async def test_inner_signatures_do_not_leak(text):
+    from app.huaian_collector import HuaianCollector
+    from tests.test_huaian_collector import HuaianDetailPage, table_row
+
+    rows = [
+        table_row("主题分类", "政府文件", "体裁分类", "通知"),
+        table_row("索 引 号", "TEST/2026-01", "发布机构", "淮安市人民政府"),
+        table_row("文 号", "淮政发〔2026〕12号", "公开日期", "2026-05-20"),
+    ]
+    collector = HuaianCollector(None, None, HA)
+    async def evaluate(body):
+        page = HuaianDetailPage(table_rows=rows, wz3=body)
+        inspection = await collector._parse_huaian_detail(page, "隔离测试通知")
+        assert inspection.header_detected and not inspection.review_reason
+        return evaluate_record(inspection.record, [], WorkdayCalendar())
+
+    findings = await evaluate(text)
+    assert not any(f.allow_customer_output for f in findings)
+    assert not any(f.rule_code == "DATE-002" for f in findings)
+    assert findings.outcomes["DATE-002"] == "insufficient"
+    positive = await evaluate("各单位，请认真执行。\n淮安市人民政府\n2026年5月21日")
+    assert [f.rule_code for f in positive if f.allow_customer_output] == ["DATE-002"]
+    assert regional_signature_date(text, "淮安市人民政府") is None
+    outer = "现予转发，请遵照执行。\n淮安市人民政府\n2026年6月1日\n"
+    assert regional_signature_date(outer + text, "淮安市人民政府") == date(2026,6,1)
+
+
+@pytest.mark.parametrize("prefix,suffix", [
+    ("禁止适用","办理。"), ("请勿依据","办理。"), ("严禁执行","。"), ("并未根据","办理。"),
+    ("不依据","办理。"), ("未根据","办理。"), ("不按照","执行。"), ("附件：旧文摘录\n根据","办理。"),
+    ("以下系原文：\n根据","办理。"), ("“根据","办理”的表述已删除。"), ("“根据","办理”。"),
+])
+def test_non_operative_citation_remains_insufficient(prefix,suffix):
+    n = REPEALS[0]["items"][0][1]
+    doc = sample(body_text=f"{prefix}{n}{suffix}")
+    assert run_checks(doc).outcomes["JS-LIFE-002"] == "insufficient"
+    assert not any(f.rule_code=="JS-LIFE-002" for f in evaluate_record(doc, [], WorkdayCalendar()))
+    current = replace(doc, body_text=f"原规定已废止。请根据{n}办理。")
+    assert run_checks(current).outcomes["JS-LIFE-002"] == "hit"
