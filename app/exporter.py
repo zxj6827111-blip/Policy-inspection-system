@@ -30,7 +30,7 @@ from app.task_snapshot import (
 HEAD_FILL = PatternFill("solid", fgColor="1F4E78")
 ALERT_FILL = PatternFill("solid", fgColor="FCE4D6")
 LARGE_SHEET_ROW_THRESHOLD = 5_000
-EXPORT_CACHE_VERSION = 6
+EXPORT_CACHE_VERSION = 7
 
 _WORKDAY_CALENDAR = WorkdayCalendar(provider=is_workday)
 _FALLBACK_WORKDAY_CALENDAR = WorkdayCalendar()
@@ -112,14 +112,27 @@ def _format_sheet(sheet, *, lightweight: bool = False) -> None:
                 cell.number_format = "0"
 
 
+_UNMAPPED = re.compile(
+    r"(?:(?:https?:)?//(?:www\.)?suqian\.gov\.cn)?/zcwjk/unresolved/"
+    r"([^\s/?#\"'<>]*?)(?:\.shtml|(?=[\s/?#\"'<>]|$))",
+    re.IGNORECASE,
+)
+
+
+def _export_text(value: str) -> str:
+    value = ILLEGAL_CHARACTERS_RE.sub("�", value).replace("\ufffe", "�").replace("\uffff", "�")
+    if "unresolved" in value.lower():
+        value = _UNMAPPED.sub(lambda m: f"未映射（库存编号：{m[1] or '未知'}）", value.replace(r"\/", "/"))
+    return value
+
+
 def _write_sheet(workbook: Workbook, name: str, headers: list[str], rows: list[tuple]) -> None:
     sheet = workbook.create_sheet(name)
     sheet.append(headers)
     for row_index, row in enumerate(rows, 2):
         # 网页及复核文字必须按文本导出，不能让公式、错误常量或非法 XML 字符破坏工作簿。
         safe_row = [
-            ILLEGAL_CHARACTERS_RE.sub("�", value).replace("\ufffe", "�").replace("\uffff", "�")
-            if isinstance(value, str) else value for value in row
+            _export_text(value) if isinstance(value, str) else value for value in row
         ]
         sheet.append(safe_row)
         for column, value in enumerate(safe_row, 1):
@@ -131,7 +144,8 @@ def _write_sheet(workbook: Workbook, name: str, headers: list[str], rows: list[t
         link_column = len(headers)
         for row_index in range(2, sheet.max_row + 1):
             cell = sheet.cell(row_index, link_column)
-            if isinstance(cell.value, str) and cell.value.startswith(("http://", "https://")):
+            if (isinstance(cell.value, str) and cell.value.startswith(("http://", "https://"))
+                    and "未映射（库存编号：" not in cell.value):
                 cell.hyperlink = cell.value
                 cell.style = "Hyperlink"
     else:
@@ -142,6 +156,7 @@ def _write_sheet(workbook: Workbook, name: str, headers: list[str], rows: list[t
         for row in sheet.iter_rows(min_row=2):
             for cell in row:
                 if (isinstance(cell.value, str) and cell.value.startswith(("http://", "https://"))
+                        and "未映射（库存编号：" not in cell.value
                         and (name not in {"关联待核", "关联核查"} or cell.column == len(headers))):
                     cell.hyperlink = cell.value
                     cell.style = "Hyperlink"

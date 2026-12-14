@@ -2085,7 +2085,11 @@ async def exclude_recon_endpoint(
 # ===================== M5: Reading Linkage / Media / Interpretation / Rectification =====================
 
 def _check_observation_scope(job_id: int | None, document_id: int) -> None:
-    if job_id is not None:
+    if job_id is None:
+        with db.connect() as conn:
+            if not conn.execute("SELECT 1 FROM policy_documents WHERE id=?", (document_id,)).fetchone():
+                raise HTTPException(404, "文件不存在")
+    else:
         with db.connect() as conn:
             bound = conn.execute(
                 """SELECT 1 FROM document_snapshots d JOIN scan_jobs j ON j.id=d.job_id
@@ -2236,6 +2240,7 @@ async def create_interpretation_endpoint(
 ):
     """Create a policy interpretation record for a document (M5)."""
     from app.interpretation import INTERPRETATION_TYPES, InterpretationInput, create_interpretation
+    _check_observation_scope(None, doc_id)
     if payload.interpretation_type not in {*INTERPRETATION_TYPES, "unknown"}:
         raise HTTPException(400, "不支持的解读类型")
     interp_id = create_interpretation(db, InterpretationInput(
@@ -2527,6 +2532,7 @@ async def ocr_queue_enqueue_endpoint(
 ):
     """将文档入队 OCR 处理（M6-4）。"""
     from app.ocr_queue import enqueue
+    _check_observation_scope(payload.job_id, doc_id)
     item_id = enqueue(
         db, doc_id, job_id=payload.job_id, priority=payload.priority,
         max_attempts=payload.max_attempts, requested_by=user.username,

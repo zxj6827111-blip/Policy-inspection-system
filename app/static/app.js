@@ -6,6 +6,7 @@ function escapeHtml(value) {
 }
 function validatedUrl(value) {
   try {
+    if (!value || /\/zcwjk\/unresolved\//i.test(value)) return '#';
     const parsed = new URL(value, window.location.origin);
     return ['http:', 'https:'].includes(parsed.protocol) ? parsed.href : '#';
   } catch { return '#'; }
@@ -446,6 +447,8 @@ function formatCellValue(value) {
   if (typeof value === 'boolean') return value ? '是' : '否';
   if (typeof value === 'number') return `<span class="num">${fmtNum(value)}</span>`;
   if (typeof value === 'string') {
+    const stub = value.match(/\/zcwjk\/unresolved\/([^/?#]+?)\.shtml/i);
+    if (stub) return escapeHtml('未映射（库存编号：' + stub[1] + '）');
     if (/^https?:\/\//i.test(value)) {
       const display = value.length > 60 ? value.slice(0, 57) + '…' : value;
       return `<a href="${safeUrl(value)}" target="_blank" rel="noopener noreferrer">${escapeHtml(display)}</a>`;
@@ -1328,7 +1331,7 @@ function renderSitePage() {
   renderRegional(site, job);
   if (job) {
     const focusInside = $('#findings-panel').contains(document.activeElement);
-    if (!focusInside) renderFindings(job.id).catch(() => {});
+    if (!focusInside || renderedFindingsJob !== job.id) renderFindings(job.id, true).catch(() => {});
     renderScanExceptions(job.id).catch(() => {});
   } else {
     $('#findings-panel').hidden = true;
@@ -1337,11 +1340,22 @@ function renderSitePage() {
 }
 
 // ---------- 问题复核 ----------
-async function renderFindings(jobId) {
+async function renderFindings(jobId, background = false) {
   const serial = ++findingsRequest;
+  const body = $('#findings-body');
+  const viewKey = [jobId, reviewFilter, reviewPage].join(':');
+  // 切换任务、分页和筛选时立刻撤下旧卡；避免用户在新队列加载时编辑、提交上一批记录。
+  if (body.dataset.queue !== viewKey) {
+    body.replaceChildren();
+    body.dataset.queue = viewKey;
+    $('#review-page-info').textContent = '加载中…';
+    $('#review-prev').disabled = true;
+    $('#review-next').disabled = true;
+  }
   const queue = await api(`/api/jobs/${jobId}/review-queue?review_status=${reviewFilter}&page=${reviewPage}&page_size=10`);
   const site = siteByKey()[currentSiteKey];
   if (serial !== findingsRequest || !site || displayJobFor(site)?.id !== jobId) return;
+  if (background && body.contains(document.activeElement)) return;
   if (renderedFindingsJob !== jobId) { renderedFindingsJob = jobId; }
   if (queue.page > 1 && !queue.items.length) {
     reviewPage = Math.max(1, Math.ceil(queue.total / queue.page_size));
@@ -1371,7 +1385,7 @@ async function renderFindings(jobId) {
   $('#review-page-info').textContent = queue.total ? `第 ${queue.page} / ${totalPages} 页，共 ${fmtNum(queue.total)} 条` : '当前筛选下没有问题';
   $('#review-prev').disabled = queue.page <= 1;
   $('#review-next').disabled = queue.page >= totalPages;
-  const body = $('#findings-body'); body.innerHTML = '';
+  body.replaceChildren();
   for (const finding of queue.items) {
     const card = document.createElement('article');
     card.className = 'finding-card';
