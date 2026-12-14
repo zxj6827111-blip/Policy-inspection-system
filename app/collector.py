@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 import httpx
 from playwright.async_api import Browser, BrowserContext, Page, TimeoutError as PlaywrightTimeout
 
+from app import regional_content
 from app.config import DISTRICT_SITE_IDS, TARGET_URL
 from app.domain import CooldownPause, ItemReviewRequired, PolicyListItem, PolicyRecord, RelatedLink, SafetyPause
 from app.rules import extract_authored_date, extract_declared_document_numbers
@@ -349,7 +350,7 @@ class BrowserCollector:
         finally:
             await page.close()
 
-    async def _check_browser_attachment(self, kind: str, url: str) -> dict:
+    async def _check_browser_attachment(self, kind: str, url: str, related: RelatedLink | None = None) -> dict:
         assert self.context
         self.ensure_allowed(url)
         await self.safety.before_request()
@@ -383,6 +384,10 @@ class BrowserCollector:
             empty = content_length == "0" or payload_error == "empty_file"
             review_required = status in {403, 429} or payload_error == "attachment_type_mismatch"
             ok = status in {200, 206} and not payload_error
+            if ok and related and self._detail_link_scopes():
+                regional_content.capture_attachment(
+                    related, payload, status=status, headers=response.headers, url=response.url,
+                )
             return {
                 "kind": kind,
                 "url": url,
@@ -696,9 +701,14 @@ class BrowserCollector:
         else:
             result = "ok"
             error_type = ""
+        if result == "ok" and self._detail_link_scopes():
+            proof = await self._capture_scoped_response(related, responses, page)
+        else:
+            proof = {}
         return (
             self._with_link_metadata(
                 {
+                    **proof,
                     "kind": related.kind,
                     "url": related.url or page.url,
                     "final_url": page.url,
@@ -713,12 +723,37 @@ class BrowserCollector:
             body_text,
         )
 
+    @staticmethod
+    async def _capture_scoped_response(related: RelatedLink, responses: list, page=None) -> dict:
+        # Optional evidence failure never turns an accessible link into a broken one.
+        try:
+            size = await asyncio.wait_for(
+                regional_content.capture_response(related, responses, page), timeout=4,
+            )
+            if related.kind == "附件" and size:
+                return {"evidence": f"download_size={size}"}
+        except SafetyPause:
+            raise
+        except Exception:
+            regional_content.reset_capture(related)
+        return {}
+
     async def _classify_download(self, download, related: RelatedLink) -> dict[str, Any]:
         failure = await download.failure()
         path = await download.path()
         file_path = Path(path) if path else None
         size = file_path.stat().st_size if file_path else 0
-        payload = file_path.read_bytes()[:65536] if file_path and size else b""
+        scoped = bool(self._detail_link_scopes()) and related.kind == "附件"
+        limit = regional_content.MAX_ATTACHMENT if scoped and size <= regional_content.MAX_ATTACHMENT else 65536
+        payload = b""
+        if file_path and size:
+            with file_path.open("rb") as stream:
+                payload = stream.read(limit)
+        if scoped and not failure and len(payload) == size:
+            regional_content.capture_attachment(
+                related, payload, status=None, headers={}, url=download.url, downloaded=True,
+            )
+        payload = payload[:65536]
         payload_error, evidence = attachment_payload_error(download.url or related.url, "", payload)
         mismatch = payload_error == "attachment_type_mismatch"
         ok = not failure and not payload_error
@@ -866,6 +901,8 @@ class BrowserCollector:
                     },
                     related,
                 )
+                if self._detail_link_scopes() and result["result"] == "ok" and related.kind == "附件":
+                    result.update(await self._capture_scoped_response(related, responses))
                 self.safety.after_request(status_code, "", enforce_risk=False)
                 return result
 
@@ -875,7 +912,7 @@ class BrowserCollector:
             probed = None
             if related.url and (related.kind == "附件" or not self._detail_link_scopes()):
                 with suppress(Exception):
-                    probed = await self._check_browser_attachment(related.kind, related.url)
+                    probed = await self._check_browser_attachment(related.kind, related.url, related)
             return self._finalize_click_probe(related, probed)
         except (PlaywrightTimeout, asyncio.TimeoutError, httpx.TimeoutException) as exc:
             blocked_result = finish_navigation_failure()
@@ -1207,6 +1244,7 @@ class BrowserCollector:
         def review(code: str, reason: str) -> dict:
             return self._link_error_result(related, code, reason, result="review_required")
 
+        regional_content.reset_capture(related)
         scope = self._detail_link_scopes().get(related.source_area)
         if not scope or not self._same_link_target(page.url, related.source_page_url):
             return review("source_scope_mismatch", "来源页或区域已变化，未点击")
@@ -1259,7 +1297,7 @@ class BrowserCollector:
                 if not str(result.get("evidence") or "").startswith("download_size="):
                     reason = "仅定位到附件，未取得可校验的文件字节"
                 else:
-                    result["evidence"] += "；仅核验文件响应，未解析正文"
+                    result["evidence"] += "；本项仅核验文件响应，未据此判断正文"
             elif not isinstance(status, int) or not 200 <= status < 300 or not any(
                 self._same_link_target(url, related.url) for url in result.get("redirect_chain", [])
             ):
@@ -1267,7 +1305,7 @@ class BrowserCollector:
             elif comparable_title(result.get("page_title") or "") in {"首页", "网站首页"}:
                 reason = "目标疑似导航页"
             else:
-                result["evidence"] = "仅核验链接可达，未核验目标正文及反向关联"
+                result["evidence"] = "本项仅核验链接可达，未据此判断目标正文及反向关联"
         elif status is None:
             reason = "缺少目标响应证据"
         if reason:
