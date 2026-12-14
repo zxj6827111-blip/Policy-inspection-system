@@ -208,6 +208,7 @@ const batchSelected = new Set();
 let firstLoadDone = false;
 let navItems = [];
 let currentNav = null;          // 当前选中的导航 key
+let genericDetailSerial = 0;
 let genericRowsCache = [];      // 通用视图当前数据，用于行详情展开
 let authState = 'checking';
 let currentUser = null;
@@ -428,7 +429,7 @@ async function renderGenericView(label, apiPath, description) {
   try {
     const data = await api(apiPath, {signal: request.controller.signal});
     if (request.serial !== genericRequestSerial) return;
-    renderGenericData(label, data);
+    renderGenericData(label, data, apiPath);
   } catch (error) {
     if (error.name === 'AbortError') return;
     $('#generic-sub').textContent = description || '';
@@ -451,12 +452,12 @@ function formatCellValue(value) {
   return escapeHtml(JSON.stringify(value));
 }
 
-function renderGenericData(label, data) {
+function renderGenericData(label, data, apiPath = '') {
   const body = $('#generic-body');
   genericRowsCache = [];
   window.__genericLastData = data;  // 供嵌套表格行详情读取
   if (Array.isArray(data)) {
-    renderGenericTable(label, data, body);
+    renderGenericTable(label, data, body, apiPath);
     return;
   }
   if (data && typeof data === 'object') {
@@ -491,7 +492,10 @@ function renderGenericData(label, data) {
   body.innerHTML = `<div class="card"><div class="panel-pad"><p class="muted-note">${escapeHtml(String(data))}</p></div></div>`;
 }
 
-function renderGenericTable(label, rows, container) {
+function renderGenericTable(label, rows, container, apiPath) {
+  const path = (apiPath || '').split('?')[0];
+  const entity = ['/api/rectification/tasks', '/api/rectification/overdue'].includes(path)
+    ? 'rectification' : path === '/api/findings/pdf' ? 'finding' : 'detail';
   if (!rows.length) {
     container.innerHTML = `<div class="card"><div class="panel-pad"><p class="muted-note">暂无数据</p></div></div>`;
     return;
@@ -504,7 +508,7 @@ function renderGenericTable(label, rows, container) {
     <div class="panel-head"><h3>${escapeHtml(label)} <span class="muted-note">共 ${rows.length} 条</span></h3></div>
     <div class="table-wrap"><table class="mini generic-table">
       <thead><tr>${keys.map(k => `<th>${escapeHtml(k)}</th>`).join('')}<th>操作</th></tr></thead>
-      <tbody>${rows.map((row, idx) => `<tr>${keys.map(k => `<td>${formatCellValue(row[k])}</td>`).join('')}<td><button type="button" class="btn btn-sm generic-row-view" data-idx="${idx}">查看</button></td></tr>`).join('')}</tbody>
+      <tbody>${rows.map((row, idx) => `<tr>${keys.map(k => `<td>${formatCellValue(row[k])}</td>`).join('')}<td><button type="button" class="btn btn-sm generic-row-view" data-entity="${entity}" data-idx="${idx}">查看</button></td></tr>`).join('')}</tbody>
     </table></div></div>`;
   genericRowsCache = rows;
   bindGenericRowButtons(container);
@@ -530,7 +534,8 @@ function bindGenericRowButtons(scope) {
   });
 }
 
-function openGenericRow(btn) {
+async function openGenericRow(btn) {
+  const serial = ++genericDetailSerial;
   const idx = Number(btn.dataset.idx);
   const key = btn.dataset.key || '';
   let row = null;
@@ -542,16 +547,28 @@ function openGenericRow(btn) {
     row = genericRowsCache[idx];
   }
   if (!row) return;
-  // 形似 finding（id + rule_code）：优先打开证据定位对话框
-  if (row.id != null && row.rule_code && (row.district || row.title || row.url)) {
-    openEvidence(Number(row.id)).catch(error => toast(error.message));
+  // 不同表的整数主键不在一个命名空间；绝不按标题、规则或同号猜测关联。
+  const entity = btn.dataset.entity;
+  if (entity === 'rectification') {
+    if (!Number.isSafeInteger(row.id) || row.id < 1) return showGenericDetail(row);
+    try {
+      const task = await api(`/api/rectification/tasks/${row.id}`);
+      if (serial !== genericDetailSerial) return;
+      if (task.id !== row.id) throw new Error('整改任务编号不一致。');
+      showGenericDetail(task, true);
+    } catch (error) {
+      if (serial === genericDetailSerial) toast(`整改任务不可用：${error.message}`);
+    }
     return;
   }
-  // 否则在表格下方展开详情抽屉
+  if (entity === 'finding' && Number.isSafeInteger(row.id) && row.id > 0) {
+    openEvidence(row.id).catch(error => toast(error.message));
+    return;
+  }
   showGenericDetail(row);
 }
 
-function showGenericDetail(row) {
+function showGenericDetail(row, isTask = false) {
   let panel = $('#generic-detail');
   if (!panel) {
     panel = document.createElement('div');
@@ -559,15 +576,38 @@ function showGenericDetail(row) {
     panel.className = 'card generic-detail';
     $('#generic-body').appendChild(panel);
   }
-  panel.innerHTML = `<div class="panel-head"><h3>详情</h3><button type="button" class="btn btn-sm" id="generic-detail-close">关闭</button></div>
+  panel.innerHTML = `<div class="panel-head"><h3>${isTask ? '整改任务详情' : '详情'}</h3><button type="button" class="btn btn-sm" id="generic-detail-close">关闭</button></div>
     <div class="panel-pad"><dl class="kv">${Object.entries(row).map(([k, v]) =>
       `<dt>${escapeHtml(k)}</dt><dd>${v == null ? '<span class="muted-note">-</span>' : escapeHtml(typeof v === 'object' ? JSON.stringify(v) : String(v))}</dd>`
     ).join('')}</dl></div>`;
+  if (isTask) {
+    const note = document.createElement('p');
+    note.className = 'panel-pad';
+    const id = row.finding_id;
+    if (Number.isSafeInteger(id) && id > 0) {
+      const link = document.createElement('button');
+      link.type = 'button';
+      link.className = 'btn btn-sm';
+      link.textContent = `查看关联问题证据 #${id}`;
+      link.addEventListener('click', async () => {
+        try {
+          await openEvidence(id, row);
+        } catch (error) {
+          note.textContent = `关联证据不可用：${error.message}`;
+        }
+      });
+      note.appendChild(link);
+    } else {
+      note.textContent = '未关联问题，无法定位证据。';
+    }
+    panel.appendChild(note);
+  }
   panel.scrollIntoView({behavior: 'smooth', block: 'nearest'});
   $('#generic-detail-close').addEventListener('click', () => panel.remove());
 }
 
 function beginGenericRequest() {
+  genericDetailSerial += 1;
   if (genericRequestController) genericRequestController.abort();
   genericRequestController = new AbortController();
   genericRequestSerial += 1;
@@ -1294,11 +1334,18 @@ async function renderScanExceptions(jobId) {
   }
 }
 
-async function openEvidence(findingId) {
+async function openEvidence(findingId, task = null) {
   const finding = await api(`/api/findings/${findingId}/evidence`);
-  $('#evidence-subtitle').textContent = `${finding.district} · ${finding.title} · ${finding.rule_code}`;
+  if (task && (finding.id !== task.finding_id || finding.document_id !== task.document_id ||
+      finding.rule_code !== task.rule_code)) throw new Error('关联问题与整改任务不一致。');
+  if (task && finding.is_effective !== true) throw new Error('原问题已失效，请重新核对。');
+  const warning = finding.snapshot_status === 'available' ? '' : ' · 历史快照缺失或不完整';
+  $('#evidence-subtitle').textContent = `${finding.district} · ${finding.title} · ${finding.rule_code}${warning}`;
   const source = $('#evidence-source');
-  if (source) source.href = validatedUrl(finding.url);
+  if (source) {
+    source.hidden = !finding.url;
+    source.href = finding.url ? validatedUrl(finding.url) : '#';
+  }
   const fieldsBox = $('#evidence-fields');
   const fields = finding.evidence_fields || [];
   if (fieldsBox) {

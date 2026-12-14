@@ -147,7 +147,8 @@ def test_review_queue_filters_and_pages_findings(tmp_path, monkeypatch):
         for index, status in enumerate(["pending", "pending", "confirmed"]):
             Repository(db).save_record(
                 job_id, PolicyRecord("普陀区", f"文件{index}", f"https://example.test/queue/{index}"),
-                [Finding(f"RULE-{index}", "机构问题", "medium", status, "测试问题")],
+                # Use a genuinely auto-confirmable rule for the pagination fixture.
+                [Finding("DATE-001", "日期问题", "medium", status, "测试问题", allow_customer_output=True)],
             )
         pending = client.get(f"/api/jobs/{job_id}/review-queue?review_status=pending&page=1&page_size=1")
         all_items = client.get(f"/api/jobs/{job_id}/review-queue?review_status=all&page=1&page_size=10")
