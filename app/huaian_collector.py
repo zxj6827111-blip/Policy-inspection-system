@@ -24,7 +24,7 @@ HUAIAN_PAGE_SIZE = 100
 HUAIAN_MAX_EMPTY_PAGES = 1
 # 县区文件栏目使用各县区独立政府域名（全量列表实测固定集合）。
 HUAIAN_COUNTY_HOSTS = frozenset({
-    "www.zghy.gov.cn",     # 洪泽区
+    "www.zghy.gov.cn",     # 淮阴区（页面所在站点，不等同发文机关）
     "www.jinhu.gov.cn",    # 金湖县
     "www.zghaq.gov.cn",    # 淮安区
     "www.xuyi.gov.cn",     # 盱眙县

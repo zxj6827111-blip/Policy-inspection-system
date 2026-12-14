@@ -286,6 +286,8 @@ function renderNav(items) {
     return;
   }
   const grouped = {};
+  const tag = document.querySelector('.topbar .sub');
+  if(tag) tag.textContent = navItems.length + ' 项导航 · 站点扫描 · 风控信号自动暂停';
   for (const item of navItems) {
     (grouped[item.group] = grouped[item.group] || []).push(item);
   }
@@ -345,6 +347,10 @@ async function navigate(key, apiPath) {
     showView('overview');
     renderOverviewDashboard().catch(error => toast(error.message));
     return;
+  }
+  if (key === 'city-recon') {
+    showView('generic');
+    return renderCityReconciliation();
   }
   if (key === 'scan-jobs') {
     showView('generic');
@@ -1762,6 +1768,7 @@ $('#overview-refresh').addEventListener('click', () => renderOverviewDashboard()
 // 通用视图刷新按钮
 $('#generic-refresh').addEventListener('click', () => {
   const btn = $('#generic-refresh');
+  if (btn.dataset.mode === 'city-recon') return renderCityReconciliation();
   if (btn.dataset.mode === 'scan-jobs') return renderScanJobsView();
   if (btn.dataset.mode === 'problems' && PROBLEM_VIEWS[currentNav]) return renderProblemsView(currentNav);
   if (btn.dataset.mode === 'exceptions') return renderExceptionView();

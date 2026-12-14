@@ -49,6 +49,8 @@ from app.findings_model import (
     legacy_review_status,
 )
 from app.jobs import JobManager
+from app.city_recon.api import router as city_router
+from app.city_recon.service import enabled as city_enabled
 
 
 db = Database()
@@ -84,6 +86,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="政府政策文件扫描检查系统", version="0.2.0-phase1", lifespan=lifespan)
+app.include_router(city_router)
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "app" / "static")), name="static")
 
 # M6: 请求上下文中间件（request_id + 请求日志）
@@ -2823,7 +2826,12 @@ async def nav_items_endpoint(user: CurrentUser | None = Depends(get_optional_use
         return []
     user_roles = set(user.roles)
     visible = []
-    for item in NAV_ITEMS:
+    items = list(NAV_ITEMS)
+    if city_enabled():
+        items.insert(11, {"key": "city-recon", "label": "市库同步核查", "group": "quality",
+                          "api": "/api/city-recon", "icon": "recon",
+                          "description": "淮安、宿迁 · 市库与原发逐件对账"})
+    for item in items:
         required_roles = item.get("roles")
         if required_roles and not (user_roles & set(required_roles)):
             continue

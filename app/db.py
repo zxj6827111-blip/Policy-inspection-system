@@ -403,6 +403,8 @@ class Database:
             from app.migrations.trust_r1 import apply_trust_r1
 
             apply_trust_r1(conn)
+            from app.migrations.city_recon import migrate
+            migrate(conn)
 
     @staticmethod
     def _migrate_rectify_ledger(conn: sqlite3.Connection) -> None:
