@@ -129,6 +129,9 @@ def test_old_file_requires_full_title_number_and_known_state(effect, expected):
     (f"不再按照{OLD}执行。", False), (f"原规定已废止，原依据{OLD}。", False),
     (f"关于废止《{TITLE}》（{OLD}）的通知。", False),
     (f"此前已废止{OLD}。按照{OLD}办理。", True),
+    ("根据《市政府关于印发淮安市历史文化名城保护管理办法的通知》（淮政规〔2011〕7号）执行。", True),
+    ("过去根据《市政府关于印发淮安市历史文化名城保护管理办法的通知》（淮政规〔2011〕7号）执行。", False),
+    ("根据《市政府关于印发淮安市历史文化名城保护管理办法的通知》（淮政规〔2011〕7号）执行的规定已废止。", False),
 ])
 def test_operational_citation_is_review_only(text, expect):
     r = sample(body_text=text)

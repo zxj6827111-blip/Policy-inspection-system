@@ -276,12 +276,18 @@ def _lifecycle(r: PolicyRecord, audit: Audit):
                 snippet = left + number + right
                 stated_title = re.search(r"《([^《》]{2,130})》[(（]?$", left)
                 # A quoted title that contradicts the registered one is an identity ambiguity.
-                same_title = not stated_title or compact(stated_title[1]) == compact(title)
+                if stated_title and compact(stated_title[1]) != compact(title):
+                    continue
+                # “历史” in a verified title (e.g. 历史文化名城) isn't a historical-use cue.
+                # Mask only its inner text for negation, keeping the full evidence intact.
+                context = snippet
+                if stated_title:
+                    context = snippet[:stated_title.start(1)] + snippet[stated_title.end(1):]
                 # "根据宿政…" is a verb followed by a complete number, while "新宿政…"
                 # is a different prefix even if a suffix says 仍有效. No substring matches.
                 active = _ACTIVE.search(left)
                 boundary = not left or left[-1] in "(（、:：,，》"
-                if (same_title and not _NEGATIVE.search(snippet)
+                if (not _NEGATIVE.search(context)
                         and (active or (boundary and re.match(r"^[)）]?(?:继续执行|仍有效|继续有效|仍适用)", right)))):
                     snippets.append(snippet)
             after = bool(current and r.authored_date and str(r.authored_date.year) in current and not audit.date_conflict
