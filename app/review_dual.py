@@ -12,7 +12,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.db import Database, utc_now
+from app.repository import refresh_job_counts
 from app.findings_model import (
+    EFFECTIVE_FINDING_SQL,
     HUMAN_CONFIRMED,
     HUMAN_DISMISSED,
     HUMAN_NEEDS_MORE,
@@ -49,9 +51,10 @@ def assign_dual_review(
     now = utc_now()
     inserted = 0
     with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         for fid in finding_ids:
             finding = conn.execute(
-                "SELECT id, job_id FROM rule_findings WHERE id=?", (fid,)
+                f"SELECT f.id, f.job_id FROM rule_findings f WHERE f.id=? AND {EFFECTIVE_FINDING_SQL}", (fid,)
             ).fetchone()
             if not finding:
                 continue
@@ -99,8 +102,10 @@ def submit_dual_review(
     human = decision_to_human(decision)
     now = utc_now()
     with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         assignment = conn.execute(
-            "SELECT * FROM review_assignments WHERE finding_id=?", (finding_id,)
+            f"""SELECT a.* FROM review_assignments a JOIN rule_findings f ON f.id=a.finding_id
+                WHERE a.finding_id=? AND {EFFECTIVE_FINDING_SQL}""", (finding_id,)
         ).fetchone()
         if not assignment:
             raise ValueError("该问题未分配双人复核任务")
@@ -175,9 +180,10 @@ def submit_dual_review(
                     (finding_id, legacy, note, now),
                 )
                 conn.execute(
-                    "UPDATE rule_findings SET human_status=?, review_status=? WHERE id=?",
+                    "UPDATE rule_findings SET human_status=?, review_status=?, review_origin_id=NULL, review_origin_event_id=NULL, manual_recheck=0 WHERE id=?",
                     (human, review_status, finding_id),
                 )
+                refresh_job_counts(conn, assignment["job_id"])
             else:
                 consistency = "disagree"
                 arb_status = "pending"
@@ -209,8 +215,10 @@ def arbitrate(
     human = decision_to_human(decision)
     now = utc_now()
     with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         assignment = conn.execute(
-            "SELECT * FROM review_assignments WHERE finding_id=?", (finding_id,)
+            f"""SELECT a.* FROM review_assignments a JOIN rule_findings f ON f.id=a.finding_id
+                WHERE a.finding_id=? AND {EFFECTIVE_FINDING_SQL}""", (finding_id,)
         ).fetchone()
         if not assignment:
             raise ValueError("该问题未分配双人复核任务")
@@ -256,9 +264,10 @@ def arbitrate(
             (finding_id, legacy, note, now),
         )
         conn.execute(
-            "UPDATE rule_findings SET human_status=?, review_status=? WHERE id=?",
+            "UPDATE rule_findings SET human_status=?, review_status=?, review_origin_id=NULL, review_origin_event_id=NULL, manual_recheck=0 WHERE id=?",
             (human, review_status, finding_id),
         )
+        refresh_job_counts(conn, assignment["job_id"])
         conn.execute(
             """UPDATE review_assignments
             SET arbitration_status='resolved', arbitrator_id=?, arbitrator_username=?,

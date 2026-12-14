@@ -383,9 +383,18 @@ def test_reconcile_closes_findings_from_any_earlier_job(tmp_path):
     document_id = repo.save_record(job_legacy, record, [finding])
     repo.save_record(job_baseline, record, [])
 
-    counts = repo.reconcile_rectifications(job_checking, document_id)
-
-    assert counts["closed"] == 1, counts
+    # An empty result list or a job with no fresh observation is not evidence.
+    assert repo.reconcile_rectifications(job_checking, document_id)["closed"] == 0
+    from app.rules import evaluate_record
+    complete = PolicyRecord(
+        record.district, record.title, record.url, header_detected=True,
+        source_id="123", issuing_agency="测试局", page_document_number="沪测〔2024〕1号",
+        published_date=date(2024, 1, 3), authored_date=date(2024, 1, 2),
+        disclosure_attribute="主动公开", topic_category="测试",
+    )
+    repo.save_record(job_checking, complete, evaluate_record(complete, [], WorkdayCalendar()))
+    # The engine already wrote one closure; a retry cannot close it again.
+    assert repo.reconcile_rectifications(job_checking, document_id)["closed"] == 0
     with db.connect() as conn:
         row = conn.execute(
             "SELECT baseline_job_id,kind,rule_code FROM finding_transitions WHERE job_id=?",
@@ -555,8 +564,8 @@ async def test_multiple_vanished_documents_keep_separate_audit_rows(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_vanished_document_offline_closes_its_open_findings(tmp_path):
-    """详情页已经不成壳了才记销号，并把它移出问题库。"""
+async def test_vanished_document_offline_keeps_its_open_findings(tmp_path):
+    """疑似下线、表头丢失和采集异常不能当作已整改。"""
     db, repo, _baseline, checking, target, _item, document_id = _seed_vanished_case(
         tmp_path, "vanished-offline.db"
     )
@@ -579,10 +588,10 @@ async def test_vanished_document_offline_closes_its_open_findings(tmp_path):
         events = [r[0] for r in conn.execute(
             "SELECT event_type FROM job_events WHERE job_id=? AND event_type LIKE 'vanished%'", (checking,)
         ).fetchall()]
-    assert current == 0
-    assert [dict(t)["baseline_job_id"] for t in transitions] == [_baseline]
-    assert "列表外文档复验" in transitions[0]["d"]
-    assert "vanished_recheck_closed" in events
+    assert current == 1
+    assert transitions == []
+    assert "vanished_recheck_insufficient" in events
+    assert "vanished_recheck_closed" not in events
 
     from app.findings_model import OPEN_PROBLEM_RULE
 
@@ -591,7 +600,7 @@ async def test_vanished_document_offline_closes_its_open_findings(tmp_path):
             f"SELECT count(*) FROM rule_findings f WHERE COALESCE(f.is_current,1)=1"
             f" AND f.allow_customer_output=1 AND {OPEN_PROBLEM_RULE}"
         ).fetchone()[0]
-    assert ledger == 0
+    assert ledger == 1
 
 
 def test_vanished_candidates_exclude_docs_already_rechecked_this_job(tmp_path):

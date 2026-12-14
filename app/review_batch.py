@@ -7,11 +7,12 @@ from typing import Any
 
 from app.db import Database, utc_now
 from app.findings_model import (
+    EFFECTIVE_FINDING_SQL,
     HUMAN_CONFIRMED,
     HUMAN_DISMISSED,
     legacy_review_status,
 )
-from app.repository import Repository
+from app.repository import refresh_job_counts
 
 
 @dataclass
@@ -54,9 +55,11 @@ def batch_review(
     skipped = 0
     errors: list[dict[str, Any]] = []
     with db.connect() as conn:
-        for fid in finding_ids:
+        conn.execute("BEGIN IMMEDIATE")
+        changed_jobs = set()
+        for fid in dict.fromkeys(finding_ids):
             row = conn.execute(
-                "SELECT id, machine_status, human_status, rule_code FROM rule_findings WHERE id=?",
+                f"SELECT f.* FROM rule_findings f WHERE f.id=? AND {EFFECTIVE_FINDING_SQL}",
                 (fid,),
             ).fetchone()
             if not row:
@@ -94,10 +97,13 @@ def batch_review(
                 ),
             )
             conn.execute(
-                "UPDATE rule_findings SET human_status=?, review_status=? WHERE id=?",
+                "UPDATE rule_findings SET human_status=?, review_status=?, review_origin_id=NULL, review_origin_event_id=NULL, manual_recheck=0 WHERE id=?",
                 (human, review_status, fid),
             )
             updated += 1
+            changed_jobs.add(row["job_id"])
+        for job_id in changed_jobs:
+            refresh_job_counts(conn, job_id)
     return BatchReviewResult(
         total=len(finding_ids), updated=updated, skipped=skipped, errors=errors
     )
@@ -121,35 +127,35 @@ def cluster_findings(
     with db.connect() as conn:
         if dimension == "rule_code":
             rows = conn.execute(
-                """SELECT f.id, f.rule_code FROM rule_findings f
-                WHERE f.job_id=? AND COALESCE(f.is_current,1)=1 ORDER BY f.rule_code""",
+                f"""SELECT f.id, f.rule_code FROM rule_findings f
+                WHERE f.job_id=? AND {EFFECTIVE_FINDING_SQL} ORDER BY f.rule_code""",
                 (job_id,),
             ).fetchall()
             for r in rows:
                 groups.setdefault(r["rule_code"] or "unknown", []).append(int(r["id"]))
         elif dimension == "district":
             rows = conn.execute(
-                """SELECT f.id, d.district FROM rule_findings f
+                f"""SELECT f.id, d.district FROM rule_findings f
                 JOIN policy_documents d ON d.id=f.document_id
-                WHERE f.job_id=? AND COALESCE(f.is_current,1)=1 ORDER BY d.district""",
+                WHERE f.job_id=? AND {EFFECTIVE_FINDING_SQL} ORDER BY d.district""",
                 (job_id,),
             ).fetchall()
             for r in rows:
                 groups.setdefault(r["district"] or "unknown", []).append(int(r["id"]))
         elif dimension == "source_site":
             rows = conn.execute(
-                """SELECT f.id, d.source_site FROM rule_findings f
+                f"""SELECT f.id, d.source_site FROM rule_findings f
                 JOIN policy_documents d ON d.id=f.document_id
-                WHERE f.job_id=? AND COALESCE(f.is_current,1)=1 ORDER BY d.source_site""",
+                WHERE f.job_id=? AND {EFFECTIVE_FINDING_SQL} ORDER BY d.source_site""",
                 (job_id,),
             ).fetchall()
             for r in rows:
                 groups.setdefault(r["source_site"] or "unknown", []).append(int(r["id"]))
         else:  # document_number_prefix
             rows = conn.execute(
-                """SELECT f.id, d.page_document_number FROM rule_findings f
+                f"""SELECT f.id, d.page_document_number FROM rule_findings f
                 JOIN policy_documents d ON d.id=f.document_id
-                WHERE f.job_id=? AND COALESCE(f.is_current,1)=1""",
+                WHERE f.job_id=? AND {EFFECTIVE_FINDING_SQL}""",
                 (job_id,),
             ).fetchall()
             for r in rows:

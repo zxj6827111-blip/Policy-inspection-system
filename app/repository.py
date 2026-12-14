@@ -7,11 +7,115 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from app.db import Database, utc_now
-from app.findings_model import RECTIFIED_BY_LATER_SCAN
+from app.findings_model import (
+    EFFECTIVE_FINDING_SQL, OPEN_PROBLEM_RULE, RECTIFIED_BY_LATER_SCAN, STRICT_AUTO_CONFIRM_RULES,
+    legacy_review_status, map_legacy_status_to_machine,
+)
+from app.rules import EvaluatedFindings, RULE_VERSIONS
 from app.domain import Finding, PolicyListItem, PolicyRecord
 
 
 PAGE_LINK_CHECK_VERSION = 2
+
+
+def refresh_job_counts(conn, job_id: int) -> dict[str, int]:
+    """Refresh on the writer connection; progress must never add another delta."""
+    from app.finding_counts import compute_counts_from_rows
+
+    rows = conn.execute(
+        f"""SELECT rule_code, machine_status, human_status, review_status,
+            allow_customer_output FROM rule_findings f
+            WHERE f.job_id=? AND {EFFECTIVE_FINDING_SQL}""", (job_id,),
+    )
+    counts = compute_counts_from_rows([dict(row) for row in rows])
+    columns = ", ".join(f"{key}=?" for key in counts)
+    conn.execute(f"UPDATE scan_jobs SET {columns} WHERE id=?", (*counts.values(), job_id))
+    return counts
+
+
+def _hash(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _key(row: dict) -> str:
+    return row["stable_key"] or f"{row['document_id']}:{row['rule_code']}"
+
+
+def _review(conn, previous: dict | None, fingerprint: str, version: str):
+    """Never infer a decision from the legacy UI projection or an unaudited field."""
+    if previous is None:
+        return "unreviewed", None, None, False
+    # A direct review always supersedes an inherited event. Do not silently
+    # turn one vote or an unresolved disagreement into a final decision.
+    event = conn.execute(
+        """SELECT fr.* FROM finding_reviews fr WHERE fr.finding_id=?
+           ORDER BY fr.id DESC LIMIT 1""", (previous["id"],),
+    ).fetchone()
+    if not event and previous["review_origin_event_id"]:
+        event = conn.execute(
+            """SELECT fr.* FROM finding_reviews fr
+               JOIN rule_findings original ON original.id=fr.finding_id
+               JOIN scan_jobs j ON j.id=original.job_id AND j.deleted_at IS NULL
+               WHERE fr.id=? AND fr.finding_id=? AND original.document_id=?
+                 AND original.rule_code=? AND original.rule_version=?
+                 AND original.evidence_fingerprint=? AND NOT EXISTS (
+                     SELECT 1 FROM finding_reviews r WHERE r.finding_id=fr.finding_id AND r.id>fr.id
+                 )""",
+            (previous["review_origin_event_id"], previous["review_origin_id"],
+             previous["document_id"], previous["rule_code"], version, fingerprint),
+        ).fetchone()
+    status = previous["human_status"] or "unreviewed"
+    if status == "unreviewed" and not event:
+        return status, None, None, bool(previous["manual_recheck"])
+    if (
+        event and status in {"human_confirmed", "human_dismissed", "needs_more_evidence"}
+        and event["decision"] == status and event["created_at"]
+        and event["reviewer_username"] not in ("", "legacy", None)
+        and previous["rule_version"] == version
+        and fingerprint and previous["evidence_fingerprint"] == fingerprint
+        and not conn.execute(
+            """SELECT 1 FROM review_assignments WHERE finding_id IN (?,?)
+               AND consistency NOT IN ('agree','arbitrated')""",
+            (previous["id"], event["finding_id"]),
+        ).fetchone()
+    ):
+        return status, event["finding_id"], event["id"], False
+    return "unreviewed", None, None, True
+
+
+def _machine_policy(conn, code: str, version: str, machine: str, manual: bool, now: str):
+    if machine in {"pending", "confirmed", "dismissed"}:
+        machine = map_legacy_status_to_machine(machine, code)
+    authorized = code in STRICT_AUTO_CONFIRM_RULES and not manual and conn.execute(
+        """SELECT 1 FROM rule_versions WHERE rule_id=? AND version=?
+           AND julianday(effective_from)<=julianday(?)
+           AND (effective_to IS NULL OR julianday(effective_to)>julianday(?))
+           AND degraded=0 AND auto_confirm_allowed=1 AND allow_customer_output=1""",
+        (code, version, now, now),
+    ).fetchone() is not None
+    if machine == "confirmed_by_rule" and not authorized:
+        machine = "suspected"
+    return machine, int(authorized)
+
+
+def _store_observations(conn, job_id, document_id, scope, findings, now):
+    # Only a real, complete engine evaluation may attest to a pass.
+    outcomes = dict.fromkeys(RULE_VERSIONS, "not_run")
+    if isinstance(findings, EvaluatedFindings):
+        outcomes.update(findings.outcomes)
+    versions = dict(RULE_VERSIONS)
+    for finding in findings:
+        versions[finding.rule_code] = finding.rule_version
+        outcomes[finding.rule_code] = "hit"
+    conn.executemany(
+        """INSERT INTO rule_observations(job_id,document_id,rule_code,rule_version,site_scope,outcome,observed_at)
+           VALUES (?,?,?,?,?,?,?) ON CONFLICT(job_id,document_id,rule_code) DO UPDATE SET
+           rule_version=excluded.rule_version,site_scope=excluded.site_scope,
+           outcome=excluded.outcome,observed_at=excluded.observed_at""",
+        [(job_id, document_id, code, versions[code], scope, result, now)
+         for code, result in outcomes.items()],
+    )
+    return outcomes
 
 
 class Repository:
@@ -22,9 +126,14 @@ class Repository:
         raw = asdict(record)
         raw["published_date"] = record.published_date.isoformat() if record.published_date else None
         raw["authored_date"] = record.authored_date.isoformat() if record.authored_date else None
-        content_hash = hashlib.sha256(json.dumps(raw, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        content_hash = _hash(raw)
+        if isinstance(findings, EvaluatedFindings) and findings.input_hash != content_hash:
+            raise ValueError("规则评估与待存档快照不一致，须重新评估")
         now = utc_now()
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT 1 FROM scan_jobs WHERE id=? AND deleted_at IS NULL", (job_id,)).fetchone():
+                raise ValueError("任务已删除或不存在")
             existing = conn.execute("SELECT id FROM policy_documents WHERE url=?", (record.url,)).fetchone()
             if existing:
                 document_id = int(existing["id"])
@@ -46,117 +155,80 @@ class Repository:
                      record.topic_category, record.disclosure_attribute, content_hash, now, job_id, job_id, now, now),
                 )
                 document_id = int(cur.lastrowid)
+            # Preserve the pre-upgrade evidence before changing a same-job snapshot.
+            # A genuinely absent snapshot stays explicitly unavailable.
             conn.execute(
-                "INSERT OR REPLACE INTO document_snapshots(job_id,document_id,captured_at,raw_json) VALUES(?,?,?,?)",
-                (job_id, document_id, now, json.dumps(raw, ensure_ascii=False)),
-            )
-            # Lineage-preserving rescan: never delete finding_reviews / review_decisions.
-            # Old current findings are marked superseded; human conclusions inherit by stable_key.
-            import json as _json
-            from app.findings_model import legacy_review_status, map_legacy_status_to_machine
-            from app.finding_counts import compute_counts_from_rows
-
-            prior_rows = [
-                dict(row)
-                for row in conn.execute(
-                    """SELECT * FROM rule_findings
-                    WHERE job_id=? AND document_id=? AND COALESCE(is_current, 1)=1""",
-                    (job_id, document_id),
-                ).fetchall()
-            ]
-            prior_by_rule = {row["rule_code"]: row for row in prior_rows}
-            # Also inherit from any historical current-or-not human decisions on same stable key
-            inherited_human: dict[str, dict] = {}
-            for row in conn.execute(
-                """SELECT rule_code, human_status, review_status, rule_version, id
-                FROM rule_findings
-                WHERE job_id=? AND document_id=? AND human_status IS NOT NULL
-                  AND human_status != '' AND human_status != 'unreviewed'
-                ORDER BY id DESC""",
+                f"""INSERT OR IGNORE INTO finding_snapshots(finding_id,raw_json,captured_at)
+                    SELECT f.id,COALESCE(ds.raw_json,'{{}}'),COALESCE(ds.captured_at,'')
+                    FROM rule_findings f LEFT JOIN document_snapshots ds
+                      ON ds.job_id=f.job_id AND ds.document_id=f.document_id
+                    WHERE f.job_id=? AND f.document_id=? AND {EFFECTIVE_FINDING_SQL}""",
                 (job_id, document_id),
-            ).fetchall():
-                code = row["rule_code"]
-                if code not in inherited_human:
-                    inherited_human[code] = dict(row)
+            )
+            snapshot_json = json.dumps(raw, ensure_ascii=False)
+            scope = record.source_site or record.district
+            conn.execute(
+                """INSERT INTO document_snapshots(job_id,document_id,captured_at,raw_json)
+                   VALUES(?,?,?,?) ON CONFLICT(job_id,document_id) DO UPDATE SET
+                   captured_at=excluded.captured_at,raw_json=excluded.raw_json,source_snapshot_id=NULL
+                   WHERE raw_json<>excluded.raw_json OR source_snapshot_id IS NOT NULL""",
+                (job_id, document_id, now, snapshot_json),
+            )
+            outcomes = _store_observations(conn, job_id, document_id, scope, findings, now)
+            prior_rows = [dict(row) for row in conn.execute(
+                f"""SELECT f.* FROM rule_findings f WHERE f.document_id=? AND f.job_id<=?
+                    AND {EFFECTIVE_FINDING_SQL} AND {RECTIFIED_BY_LATER_SCAN}
+                    ORDER BY f.job_id DESC,f.id DESC""", (document_id, job_id),
+            )]
+            previous_by_key = {}
+            for row in prior_rows:
+                previous_by_key.setdefault(_key(row), row)
 
-            new_ids_by_rule: dict[str, int] = {}
+            new_ids = {}
             for f in findings:
-                machine = getattr(f, "machine_status", None) or f.status
-                if machine in {"pending", "confirmed", "dismissed"}:
-                    machine = map_legacy_status_to_machine(machine, f.rule_code)
-                human = getattr(f, "human_status", None) or "unreviewed"
-                if f.rule_code in inherited_human:
-                    prev = inherited_human[f.rule_code]
-                    if prev.get("human_status") and prev["human_status"] != "unreviewed":
-                        human = prev["human_status"]
-                    elif prev.get("review_status") in {"confirmed", "dismissed"}:
-                        human = (
-                            "human_confirmed"
-                            if prev["review_status"] == "confirmed"
-                            else "human_dismissed"
-                        )
-                elif f.rule_code in prior_by_rule:
-                    prev = prior_by_rule[f.rule_code]
-                    if prev.get("human_status") and prev["human_status"] != "unreviewed":
-                        human = prev["human_status"]
-                    elif prev.get("review_status") in {"confirmed", "dismissed"}:
-                        human = (
-                            "human_confirmed"
-                            if prev["review_status"] == "confirmed"
-                            else "human_dismissed"
-                        )
-                allow = 1 if getattr(f, "allow_customer_output", False) else 0
-                if f.rule_code.startswith("AGENCY-") or f.rule_code.startswith("ORG-"):
-                    allow = 0
-                elif f.rule_code in {"META-001", "DOC-001", "DOC-002", "DATE-001", "DATE-002"}:
-                    allow = 1
-                    if machine in {"pending", "confirmed"} or machine == "confirmed_by_rule":
-                        machine = (
-                            "confirmed_by_rule"
-                            if f.status in {"confirmed", "confirmed_by_rule"}
-                            or machine == "confirmed_by_rule"
-                            else machine
-                        )
-                version = getattr(f, "rule_version", None) or "1.0.0"
-                confidence = float(getattr(f, "confidence", 0) or 0)
-                if human == "unreviewed" and f.status in {"pending", "confirmed", "dismissed"}:
-                    review_status = f.status
-                else:
-                    review_status = legacy_review_status(machine, human)
+                # A rule may report several distinct attachments on a document.
                 stable_key = f"{document_id}:{f.rule_code}"
-                lineage_key = stable_key
+                if f.rule_code.startswith(("PDF-", "ATT-")):
+                    stable_key += ":" + _hash([f.page_value, f.body_value, f.evidence, f.evidence_fields])
+                version = f.rule_version or "1.0.0"
+                fingerprint = _hash([stable_key, version, content_hash, f.detail, f.page_value,
+                                     f.body_value, f.evidence, f.evidence_fields])
+                if stable_key in new_ids:
+                    continue
+                prev = previous_by_key.get(stable_key)
+                human, origin_id, event_id, manual = _review(conn, prev, fingerprint, version)
+                machine, allow = _machine_policy(
+                    conn, f.rule_code, version, f.machine_status or f.status, manual, now,
+                )
+                if (
+                    prev and prev["job_id"] == job_id
+                    and prev["evidence_fingerprint"] == fingerprint
+                    and prev["human_status"] == human and prev["machine_status"] == machine
+                    and prev["allow_customer_output"] == allow and prev["review_origin_event_id"] == event_id
+                    and prev["reused_from_id"] is None
+                ):
+                    new_ids[stable_key] = prev["id"]
+                    continue
+                confidence = float(f.confidence or 0)
                 cur = conn.execute(
                     """INSERT INTO rule_findings(
                         job_id,document_id,rule_code,category,severity,review_status,detail,
                         page_value,body_value,evidence,created_at,
                         machine_status,human_status,rule_version,confidence,allow_customer_output,evidence_json,
-                        is_current,superseded_by,lineage_key,stable_key,superseded_at
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,NULL)""",
+                        lineage_key,stable_key,evidence_fingerprint,review_origin_id,review_origin_event_id,
+                        site_scope,manual_recheck
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
-                        job_id,
-                        document_id,
-                        f.rule_code,
-                        f.category,
-                        f.severity,
-                        review_status,
-                        f.detail,
-                        f.page_value,
-                        f.body_value,
-                        f.evidence,
-                        now,
-                        machine,
-                        human,
-                        version,
-                        confidence,
-                        allow,
-                        _json.dumps(getattr(f, "evidence_fields", None) or [], ensure_ascii=False),
-                        1,
-                        lineage_key,
-                        stable_key,
+                        job_id, document_id, f.rule_code, f.category, f.severity,
+                        legacy_review_status(machine, human), f.detail, f.page_value, f.body_value,
+                        f.evidence, now, machine, human, version, confidence, allow,
+                        json.dumps(f.evidence_fields or [], ensure_ascii=False),
+                        stable_key, stable_key, fingerprint, origin_id, event_id, scope, int(manual),
                     ),
                 )
                 finding_id = int(cur.lastrowid)
-                new_ids_by_rule[f.rule_code] = finding_id
+                new_ids[stable_key] = finding_id
+                conn.execute("INSERT INTO finding_snapshots VALUES (?,?,?)", (finding_id, snapshot_json, now))
                 fields = list(getattr(f, "evidence_fields", None) or [])
                 if not fields:
                     for field_name, raw, source in (
@@ -194,83 +266,25 @@ class Repository:
                         ),
                     )
 
-            # Supersede previous current findings for this job/document (do not delete reviews).
+            # Preserve independent specialist results. Missing evidence on a same-job
+            # retry is not a pass and does not erase the last evidenced observation.
             for old in prior_rows:
-                new_id = new_ids_by_rule.get(old["rule_code"])
-                conn.execute(
-                    """UPDATE rule_findings
-                    SET is_current=0, superseded_by=?, superseded_at=?
-                    WHERE id=?""",
-                    (new_id, now, old["id"]),
-                )
-
-            # Point review_decisions / keep finding_reviews on old ids (immutable).
-            # Optionally mirror latest decision onto new finding for API convenience without deleting history.
-            for rule_code, new_id in new_ids_by_rule.items():
-                old = prior_by_rule.get(rule_code) or inherited_human.get(rule_code)
-                if not old:
+                if old["job_id"] != job_id:
                     continue
-                old_id = old.get("id")
-                if not old_id:
+                new_id = new_ids.get(_key(old))
+                if new_id == old["id"]:
                     continue
-                decision = conn.execute(
-                    "SELECT * FROM review_decisions WHERE finding_id=?",
-                    (old_id,),
-                ).fetchone()
-                if decision:
-                    conn.execute(
-                        """INSERT INTO review_decisions(finding_id, decision, note, reviewed_at)
-                        VALUES(?,?,?,?)
-                        ON CONFLICT(finding_id) DO UPDATE SET
-                          decision=excluded.decision,
-                          note=excluded.note,
-                          reviewed_at=excluded.reviewed_at""",
-                        (new_id, decision["decision"], decision["note"], decision["reviewed_at"]),
-                    )
-                # Do NOT copy finding_reviews rows; they remain attached to original finding_id.
-                # Link via lineage: consumers join by stable_key / superseded_by chain.
-
-            # Refresh denormalized job counters for this job (current findings only).
-            current_rows = conn.execute(
-                "SELECT * FROM rule_findings WHERE job_id=? AND COALESCE(is_current,1)=1",
-                (job_id,),
-            ).fetchall()
-            counts = compute_counts_from_rows([dict(r) for r in current_rows])
-            # Only update count columns if they exist (closeout migration).
-            cols = {r["name"] for r in conn.execute("PRAGMA table_info(scan_jobs)")}
-            if "formal_finding_count" in cols:
+                if new_id is None and (
+                    outcomes.get(old["rule_code"]) != "pass" or old["site_scope"] != scope
+                    or old["rule_version"] != RULE_VERSIONS.get(old["rule_code"])
+                ):
+                    continue
                 conn.execute(
-                    """UPDATE scan_jobs SET
-                        finding_count=?,
-                        finding_total_count=?,
-                        formal_finding_count=?,
-                        suspected_count=?,
-                        hint_count=?,
-                        insufficient_data_count=?,
-                        collection_error_count=?,
-                        auto_excluded_count=?,
-                        human_dismissed_count=?,
-                        human_confirmed_count=?
-                    WHERE id=?""",
-                    (
-                        counts["finding_count"],
-                        counts["finding_total_count"],
-                        counts["formal_finding_count"],
-                        counts["suspected_count"],
-                        counts["hint_count"],
-                        counts["insufficient_data_count"],
-                        counts["collection_error_count"],
-                        counts["auto_excluded_count"],
-                        counts["human_dismissed_count"],
-                        counts["human_confirmed_count"],
-                        job_id,
-                    ),
+                    """UPDATE rule_findings SET is_current=0, superseded_by=?, superseded_at=?
+                       WHERE id=?""", (new_id, now, old["id"]),
                 )
-            else:
-                conn.execute(
-                    "UPDATE scan_jobs SET finding_count=? WHERE id=?",
-                    (counts["finding_count"], job_id),
-                )
+            self._reconcile(conn, job_id, document_id)
+            refresh_job_counts(conn, job_id)
             return document_id
 
     def record_scan_item(
@@ -410,7 +424,7 @@ class Repository:
     def baseline_item(self, baseline_job_id: int, item: PolicyListItem) -> dict | None:
         with self.db.connect() as conn:
             row = conn.execute(
-                """SELECT s.*,
+                f"""SELECT s.*,
                 EXISTS(
                     SELECT 1 FROM link_checks l
                     WHERE l.job_id=s.job_id
@@ -421,9 +435,8 @@ class Repository:
                 ) AS has_legacy_hidden_links,
                 EXISTS(
                     SELECT 1 FROM rule_findings f
-                    WHERE f.job_id=s.job_id
-                      AND f.document_id=COALESCE(s.document_id,s.reused_document_id)
-                      AND COALESCE(f.is_current, 1)=1
+                    WHERE f.document_id=COALESCE(s.document_id,s.reused_document_id)
+                      AND {OPEN_PROBLEM_RULE}
                       AND COALESCE(f.human_status, '') <> 'human_dismissed'
                 ) AS has_open_findings,
                 EXISTS(
@@ -443,7 +456,11 @@ class Repository:
                       AND l.status_code IS NULL
                       AND COALESCE(l.error_type,'')='click_no_response'
                 ) AS has_unevidenced_broken_links
-                FROM scan_item_results s WHERE s.job_id=? AND s.target_key=? AND s.url=?
+                FROM scan_item_results s JOIN scan_jobs j ON j.id=s.job_id AND j.deleted_at IS NULL
+                WHERE s.job_id=? AND s.target_key=? AND s.url=?
+                AND NOT EXISTS(SELECT 1 FROM document_snapshots ns JOIN scan_jobs nj ON nj.id=ns.job_id
+                    WHERE ns.document_id=COALESCE(s.document_id,s.reused_document_id)
+                    AND ns.job_id>s.job_id AND nj.deleted_at IS NULL)
                 ORDER BY s.checked_at DESC LIMIT 1""",
                 (baseline_job_id, item.source_key, item.url),
             ).fetchone()
@@ -472,41 +489,87 @@ class Repository:
             ).fetchone()[0])
 
     def copy_baseline_findings(self, baseline_job_id: int, job_id: int, document_id: int) -> list[Finding]:
+        """Copy an observation once; never manufacture a fresh pass or a review."""
+        if baseline_job_id >= job_id:
+            return []
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            snapshot = conn.execute(
+                """SELECT s.* FROM document_snapshots s JOIN scan_jobs j ON j.id=s.job_id
+                   WHERE s.job_id=? AND s.document_id=? AND j.deleted_at IS NULL
+                   AND EXISTS(SELECT 1 FROM scan_jobs WHERE id=? AND deleted_at IS NULL)
+                   AND NOT EXISTS(SELECT 1 FROM document_snapshots n
+                                  JOIN scan_jobs v ON v.id=n.job_id AND v.deleted_at IS NULL
+                                  WHERE n.document_id=s.document_id AND n.job_id>s.job_id AND n.job_id<=?)""",
+                (baseline_job_id, document_id, job_id, job_id),
+            ).fetchone()
+            if not snapshot:
+                return []
+            conn.execute(
+                """INSERT INTO document_snapshots(job_id,document_id,captured_at,raw_json,source_snapshot_id)
+                   VALUES (?,?,?,?,?)""",
+                (job_id, document_id, snapshot["captured_at"], snapshot["raw_json"],
+                 snapshot["source_snapshot_id"] or snapshot["id"]),
+            )
             rows = conn.execute(
-                """SELECT * FROM rule_findings WHERE job_id=? AND document_id=?""",
-                (baseline_job_id, document_id),
+                f"""SELECT f.* FROM rule_findings f WHERE f.job_id=? AND f.document_id=?
+                    AND {OPEN_PROBLEM_RULE}
+                    AND NOT EXISTS (SELECT 1 FROM rule_findings n
+                                    WHERE n.job_id=? AND n.document_id=f.document_id
+                                    AND n.stable_key=f.stable_key)""",
+                (baseline_job_id, document_id, job_id),
             ).fetchall()
             now = utc_now()
             findings: list[Finding] = []
-            for row in rows:
-                keys = set(row.keys())
-                machine = row["machine_status"] if "machine_status" in keys and row["machine_status"] else row["review_status"]
-                human = row["human_status"] if "human_status" in keys and row["human_status"] else "unreviewed"
-                version = row["rule_version"] if "rule_version" in keys and row["rule_version"] else "1.0.0"
-                confidence = float(row["confidence"]) if "confidence" in keys and row["confidence"] is not None else 0.0
-                allow = int(row["allow_customer_output"]) if "allow_customer_output" in keys else 0
-                evidence_json = row["evidence_json"] if "evidence_json" in keys and row["evidence_json"] else "[]"
-                conn.execute(
+            for source in rows:
+                row = dict(source)
+                code, version = row["rule_code"], row["rule_version"]
+                human, origin, event, manual = _review(conn, row, row["evidence_fingerprint"], version)
+                machine, allow = _machine_policy(
+                    conn, code, version, row["machine_status"] or row["review_status"], manual, now,
+                )
+                # Reuse can narrow, never expand, the original permission.
+                allow = min(int(row["allow_customer_output"] or 0), allow)
+                if not allow and machine == "confirmed_by_rule":
+                    machine = "suspected"
+                review_status = legacy_review_status(machine, human)
+                cur = conn.execute(
                     """INSERT INTO rule_findings(
                         job_id,document_id,rule_code,category,severity,review_status,detail,
                         page_value,body_value,evidence,created_at,
-                        machine_status,human_status,rule_version,confidence,allow_customer_output,evidence_json
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        machine_status,human_status,rule_version,confidence,allow_customer_output,evidence_json,
+                        lineage_key,stable_key,evidence_fingerprint,review_origin_id,review_origin_event_id,
+                        site_scope,manual_recheck,reused_from_id
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
-                        job_id, document_id, row["rule_code"], row["category"], row["severity"],
-                        row["review_status"], row["detail"], row["page_value"], row["body_value"],
-                        row["evidence"], now, machine, human, version, confidence, allow, evidence_json,
+                        job_id, document_id, code, row["category"], row["severity"], review_status,
+                        row["detail"], row["page_value"], row["body_value"], row["evidence"], now,
+                        machine, human, version, row["confidence"], allow, row["evidence_json"],
+                        _key(row), _key(row), row["evidence_fingerprint"], origin, event,
+                        row["site_scope"], int(manual), row["id"],
                     ),
                 )
-                findings.append(
-                    Finding(
-                        row["rule_code"], row["category"], row["severity"], row["review_status"], row["detail"],
-                        row["page_value"], row["body_value"], row["evidence"],
-                        machine_status=machine, human_status=human, rule_version=version,
-                        confidence=confidence, allow_customer_output=bool(allow),
-                    )
+                fid = int(cur.lastrowid)
+                conn.execute(
+                    """INSERT INTO finding_snapshots(finding_id,raw_json,captured_at)
+                       SELECT ?,raw_json,captured_at FROM finding_snapshots WHERE finding_id=?""",
+                    (fid, row["id"]),
                 )
+                conn.execute(
+                    """INSERT INTO finding_evidence(
+                       finding_id,evidence_type,source_type,source_url,field_name,
+                       raw_value,normalized_value,excerpt,confidence,created_at)
+                       SELECT ?,evidence_type,source_type,source_url,field_name,
+                       raw_value,normalized_value,excerpt,confidence,created_at
+                       FROM finding_evidence WHERE finding_id=?""", (fid, row["id"]),
+                )
+                findings.append(Finding(
+                    code, row["category"], row["severity"], review_status, row["detail"],
+                    row["page_value"], row["body_value"], row["evidence"],
+                    machine_status=machine, human_status=human, rule_version=version,
+                    confidence=row["confidence"], allow_customer_output=bool(allow),
+                ))
+            refresh_job_counts(conn, job_id)
             return findings
 
     def copy_baseline_link_checks(self, baseline_job_id: int, job_id: int, document_id: int) -> None:
@@ -559,8 +622,9 @@ class Repository:
                           COUNT(DISTINCT f.rule_code) AS open_rules
                    FROM rule_findings f
                    JOIN policy_documents d ON d.id=f.document_id
-                   WHERE f.is_current=1 AND f.allow_customer_output=1 AND f.job_id<>?
-                     AND d.source_site=? AND {RECTIFIED_BY_LATER_SCAN}
+                   WHERE (f.allow_customer_output=1 OR f.human_status='human_confirmed')
+                     AND f.human_status<>'human_dismissed' AND f.job_id<>?
+                     AND d.source_site=? AND {OPEN_PROBLEM_RULE}
                      AND NOT EXISTS (SELECT 1 FROM scan_item_results n
                                      WHERE n.job_id=? AND n.target_key=? AND n.url=d.url)
                    GROUP BY d.id
@@ -570,108 +634,91 @@ class Repository:
         return [dict(row) for row in rows]
 
     def close_open_findings_as_vanished(self, job_id: int, document_id: int, note: str) -> int:
-        """详情页已不再展示该文件时，把这文档的现存问题记为销号并移出问题库。
+        """Compatibility entry: a missing/offline page is not affirmative remediation evidence."""
+        self.note_unavailable(job_id, document_id, "insufficient")
+        return 0
 
-        判定依据来自本轮真开过的页面，不是「本轮没看到」——所以只在复验到空壳/下线时调用。
-        """
-        now = utc_now()
+    def note_unavailable(self, job_id: int, document_id: int, outcome: str) -> None:
+        if outcome not in {"insufficient", "collection_error", "not_applicable"}:
+            raise ValueError("缺证记录不接受通过结论")
         with self.db.connect() as conn:
-            rows = [dict(r) for r in conn.execute(
-                """SELECT f.*,d.title,d.url,d.district,d.source_site FROM rule_findings f
-                   JOIN policy_documents d ON d.id=f.document_id
-                   WHERE f.document_id=? AND COALESCE(f.is_current,1)=1""", (document_id,)
-            ).fetchall()]
-            for old in rows:
-                conn.execute(
-                    """INSERT INTO finding_transitions(
-                        job_id,baseline_job_id,document_id,stable_key,rule_code,category,severity,
-                        kind,detail,before_value,after_value,source_site,district,title,document_url,recorded_at
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(job_id,stable_key,kind) DO NOTHING""",
-                    (
-                        job_id, old["job_id"], document_id,
-                        old["stable_key"] or f"{document_id}:{old['rule_code']}", old["rule_code"],
-                        old["category"], old["severity"], "closed",
-                        f"{old['detail'] or ''}｜{note}", str(old["page_value"] or ""), "",
-                        old["source_site"] or "", old["district"] or "", old["title"] or "", old["url"] or "", now,
-                    ),
-                )
-                conn.execute(
-                    "UPDATE rule_findings SET is_current=0, superseded_at=? WHERE id=?", (now, int(old["id"])),
-                )
-        return len(rows)
+            conn.execute(
+                """INSERT INTO rule_observations(job_id,document_id,rule_code,rule_version,site_scope,outcome,observed_at)
+                   SELECT ?,document_id,rule_code,rule_version,site_scope,?,? FROM rule_findings f
+                   WHERE document_id=? AND job_id<? AND """ + OPEN_PROBLEM_RULE + """
+                   ON CONFLICT(job_id,document_id,rule_code) DO NOTHING""",
+                (job_id, outcome, utc_now(), document_id, job_id),
+            )
 
     def document(self, document_id: int) -> dict | None:
         with self.db.connect() as conn:
             row = conn.execute("SELECT * FROM policy_documents WHERE id=?", (document_id,)).fetchone()
         return dict(row) if row else None
 
-    def reconcile_rectifications(
-        self, job_id: int, document_id: int,
-    ) -> dict[str, int]:
-        """增量复查后与历史对齐：本轮不再命中的记「销号」，人工驳回却又命中的记「冲突」。
+    def reconcile_rectifications(self, job_id: int, document_id: int) -> dict[str, int]:
+        """Idempotent replay; only newly inserted transitions count."""
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return self._reconcile(conn, job_id, document_id)
 
-        「历史」是这一篇文档在**所有更早任务**里仍 current 的问题，每个规则取最新一条——
-        只比指定的那一个基线任务会漏掉更早轮次留下的行（实测普陀 49 条 META-001 来自
-        job 4，基线是 job 9，于是永远没人跟它比，job 9 早就核验过字段齐全也没用）。
-        只在文档确实被重新打开并成功评估之后调用——否则「本轮没有这行」只代表没看，
-        不代表网站改好了。人工驳回过的仍按驳回结论不报，这里只留一条提醒。
-        """
-        with self.db.connect() as conn:
-            doc = conn.execute(
-                "SELECT district,source_site,title,url FROM policy_documents WHERE id=?", (document_id,),
-            ).fetchone()
-            baseline = {
-                row["rule_code"]: dict(row)
-                for row in conn.execute(
-                    """SELECT f.* FROM rule_findings f
-                    WHERE f.document_id=? AND COALESCE(f.is_current, 1)=1 AND f.job_id<?
-                      AND f.id=(SELECT f2.id FROM rule_findings f2
-                                WHERE f2.document_id=f.document_id AND f2.rule_code=f.rule_code
-                                  AND COALESCE(f2.is_current, 1)=1 AND f2.job_id<?
-                                ORDER BY COALESCE(f2.created_at, '') DESC, f2.id DESC LIMIT 1)""",
-                    (document_id, job_id, job_id),
-                ).fetchall()
-            }
-            current = {
-                row["rule_code"]: dict(row)
-                for row in conn.execute(
-                    """SELECT * FROM rule_findings
-                    WHERE job_id=? AND document_id=? AND COALESCE(is_current, 1)=1""",
-                    (job_id, document_id),
-                ).fetchall()
-            }
-        now = utc_now()
+    @staticmethod
+    def _reconcile(conn, job_id: int, document_id: int) -> dict[str, int]:
         counts = {"closed": 0, "reconfirmed_after_dismissal": 0}
-        with self.db.connect() as conn:
-            for rule_code, old in baseline.items():
-                stable_key = old["stable_key"] or f"{document_id}:{rule_code}"
-                new = current.get(rule_code)
-                if new is None:
-                    kind = "closed"
-                    after_value = ""
-                elif old["human_status"] == "human_dismissed" or new["human_status"] == "human_dismissed":
-                    kind = "reconfirmed_after_dismissal"
-                    after_value = str(new["page_value"] or "")
-                else:
-                    continue
-                conn.execute(
-                    """INSERT INTO finding_transitions(
-                        job_id,baseline_job_id,document_id,stable_key,rule_code,category,severity,
-                        kind,detail,before_value,after_value,source_site,district,title,document_url,recorded_at
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(job_id,stable_key,kind) DO NOTHING""",
-                    (
-                        job_id, old["job_id"], document_id, stable_key, rule_code,
-                        old["category"], old["severity"], kind, old["detail"],
-                        str(old["page_value"] or ""), after_value,
-                        dict(doc)["source_site"] if doc else "",
-                        dict(doc)["district"] if doc else "",
-                        dict(doc)["title"] if doc else "",
-                        dict(doc)["url"] if doc else "", now,
-                    ),
-                )
-                counts[kind] += 1
+        snapshot = conn.execute(
+            """SELECT s.raw_json FROM document_snapshots s JOIN scan_jobs j ON j.id=s.job_id
+               WHERE s.job_id=? AND s.document_id=? AND j.deleted_at IS NULL
+               AND s.source_snapshot_id IS NULL""", (job_id, document_id),
+        ).fetchone()
+        if not snapshot:
+            return counts
+        doc = json.loads(snapshot["raw_json"])
+        current = {_key(dict(r)): dict(r) for r in conn.execute(
+            f"""SELECT f.* FROM rule_findings f WHERE f.job_id=? AND f.document_id=?
+                AND {EFFECTIVE_FINDING_SQL}""", (job_id, document_id),
+        )}
+        # Compare with the latest observation *before* this job, after filtering
+        # deleted jobs and already closed cases. Never mutate old job findings.
+        earlier = conn.execute(
+            f"""SELECT f.*,o.outcome,o.rule_version AS checked_version,o.site_scope AS checked_site
+                FROM rule_findings f JOIN rule_observations o
+                  ON o.job_id=? AND o.document_id=f.document_id AND o.rule_code=f.rule_code
+                WHERE f.document_id=? AND f.job_id<? AND {EFFECTIVE_FINDING_SQL}
+                  AND {RECTIFIED_BY_LATER_SCAN}
+                ORDER BY f.job_id DESC,f.id DESC""", (job_id, document_id, job_id),
+        ).fetchall()
+        seen = set()
+        for row in earlier:
+            old = dict(row)
+            key, code = _key(old), old["rule_code"]
+            if key in seen:
+                continue
+            seen.add(key)
+            new = current.get(key)
+            if old["human_status"] == "human_dismissed" and new and old["outcome"] == "hit":
+                kind = "reconfirmed_after_dismissal"
+            elif (
+                not new and old["outcome"] == "pass" and key == f"{document_id}:{code}"
+                and old["rule_version"] == old["checked_version"]
+                and old["site_scope"] and old["site_scope"] == old["checked_site"]
+                and old["human_status"] != "human_dismissed"
+                and old["machine_status"] not in {"auto_excluded", "insufficient_data", "collection_error"}
+            ):
+                kind = "closed"
+            else:
+                continue
+            cursor = conn.execute(
+                """INSERT INTO finding_transitions(
+                    job_id,baseline_job_id,document_id,stable_key,rule_code,category,severity,
+                    kind,detail,before_value,after_value,source_site,district,title,document_url,recorded_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(job_id,stable_key,kind) DO NOTHING""",
+                (
+                    job_id, old["job_id"], document_id, key, code, old["category"], old["severity"],
+                    kind, old["detail"], old["page_value"], new["page_value"] if new else "",
+                    doc["source_site"], doc["district"], doc["title"], doc["url"], utc_now(),
+                ),
+            )
+            counts[kind] += cursor.rowcount
         return counts
 
     def incremental_decision(

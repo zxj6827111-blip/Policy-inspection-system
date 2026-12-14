@@ -38,7 +38,7 @@ def _client(tmp_path, monkeypatch):
     return db, TestClient(main_module.app)
 
 
-def test_rescan_keeps_review_history_and_inherits_human_status(tmp_path, monkeypatch):
+def test_rescan_keeps_history_but_changed_evidence_requires_review(tmp_path, monkeypatch):
     db, client = _client(tmp_path, monkeypatch)
     with client:
         headers = login(client, "reviewer", "ReviewPass123!")["headers"]
@@ -111,7 +111,10 @@ def test_rescan_keeps_review_history_and_inherits_human_status(tmp_path, monkeyp
                 "SELECT * FROM rule_findings WHERE id=?", (old_row["superseded_by"],)
             ).fetchone()
             assert int(new_row["is_current"]) == 1
-            assert new_row["human_status"] == "human_confirmed"
+            assert new_row["human_status"] == "unreviewed"
+            assert new_row["review_origin_id"] is None
+            assert new_row["manual_recheck"] == 1
+            assert new_row["allow_customer_output"] == 0
             assert new_row["rule_version"] == "1.1.0"
             # Total review rows for document+rule still 2 (immutable, not copied/deleted)
             total_hist = conn.execute(

@@ -371,6 +371,9 @@ class Database:
             self._migrate_m5(conn)
             self._migrate_m6(conn)
             self._migrate_rectify_ledger(conn)
+            from app.migrations.trust_r1 import apply_trust_r1
+
+            apply_trust_r1(conn)
 
     @staticmethod
     def _migrate_rectify_ledger(conn: sqlite3.Connection) -> None:
@@ -643,6 +646,7 @@ class Database:
     def list_jobs(self, limit: int = 30) -> list[dict[str, Any]]:
         """List jobs with live finding count semantics (formal vs total)."""
         from app.finding_counts import compute_counts_from_rows
+        from app.findings_model import EFFECTIVE_FINDING_SQL
 
         with self.connect() as conn:
             rows = conn.execute(
@@ -661,8 +665,8 @@ class Database:
             finding_rows = conn.execute(
                 f"""SELECT job_id,rule_code,machine_status,human_status,review_status,
                 allow_customer_output,is_current
-                FROM rule_findings
-                WHERE job_id IN ({placeholders}) AND COALESCE(is_current,1)=1""",
+                FROM rule_findings f
+                WHERE job_id IN ({placeholders}) AND {EFFECTIVE_FINDING_SQL}""",
                 job_ids,
             ).fetchall()
             findings_by_job: dict[int, list[dict[str, Any]]] = {job_id: [] for job_id in job_ids}

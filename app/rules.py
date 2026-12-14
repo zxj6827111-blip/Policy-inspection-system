@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from dataclasses import asdict
 from datetime import date, timedelta
 from typing import Any, Callable
 
@@ -446,6 +449,16 @@ def evaluate_organization_rules(
     return findings
 
 
+class EvaluatedFindings(list[Finding]):
+    """List-compatible engine result. Absence alone is never a pass."""
+
+    def __init__(self, record: PolicyRecord) -> None:
+        super().__init__()
+        payload = json.dumps(asdict(record), ensure_ascii=False, sort_keys=True, default=str)
+        self.input_hash = hashlib.sha256(payload.encode()).hexdigest()
+        self.outcomes = dict.fromkeys(RULE_VERSIONS, "not_run")
+
+
 def evaluate_record(
     record: PolicyRecord,
     agency_rows: list[dict],
@@ -454,7 +467,18 @@ def evaluate_record(
     *,
     include_legacy_agency: bool = True,
 ) -> list[Finding]:
-    findings: list[Finding] = []
+    findings = EvaluatedFindings(record)
+    outcomes = findings.outcomes
+    outcomes["META-001"] = "not_applicable" if not record.header_detected else "insufficient"
+    # Only complete, actually populated fields can close a previous missing-header finding.
+    if record.header_detected and not record.missing_metadata_fields and all((
+        record.source_id.strip(), record.issuing_agency.strip(), record.page_document_number.strip(),
+        record.authored_date, record.published_date, record.topic_category.strip(),
+        record.disclosure_attribute.strip(),
+    )):
+        outcomes["META-001"] = "pass"
+    outcomes["DOC-001"] = outcomes["DOC-002"] = outcomes["DOC-003"] = "insufficient"
+    outcomes["DATE-001"] = outcomes["DATE-002"] = "insufficient"
     if record.header_detected and record.missing_metadata_fields:
         missing = "、".join(record.missing_metadata_fields)
         findings.append(
@@ -486,6 +510,12 @@ def evaluate_record(
 
     if page_number and body_numbers:
         normalized_body = [normalize_document_number(number) for number in body_numbers]
+        if (
+            record.body_text.strip() and len(normalized_body) == 1
+            and DOC_NUMBER_RE.fullmatch(page_number) and page_number == normalized_body[0]
+            and not any("文号" in field or "字号" in field for field in record.missing_metadata_fields)
+        ):
+            outcomes["DOC-001"] = outcomes["DOC-003"] = "pass"
         if len(normalized_body) > 1 and page_number not in normalized_body:
             findings.append(
                 _finding(
@@ -520,6 +550,12 @@ def evaluate_record(
     authored = record.authored_date
     if authored and page_number:
         match = DOC_NUMBER_RE.search(page_number)
+        if (
+            match and match.group(0) == page_number and int(match.group(2)) == authored.year
+            and not any("文号" in field or "字号" in field or "成文" in field
+                        for field in record.missing_metadata_fields)
+        ):
+            outcomes["DOC-002"] = "pass"
         if match and int(match.group(2)) != authored.year:
             findings.append(
                 _finding(
@@ -553,7 +589,14 @@ def evaluate_record(
                 )
             )
         else:
+            dates_valid = not any("日期" in field or "时间" in field for field in record.missing_metadata_fields)
+            if dates_valid:
+                outcomes["DATE-002"] = "pass"
             days = calendar.count_between(authored, record.published_date)
+            if dates_valid and 0 <= days <= 20 and (
+                calendar.provider or (record.published_date - authored).days <= 20
+            ):
+                outcomes["DATE-001"] = "pass"
             if days > 20:
                 findings.append(
                     _finding(
@@ -587,4 +630,6 @@ def evaluate_record(
     elif include_legacy_agency and knowledge is None and agency_rows:
         pass
 
+    for finding in findings:
+        outcomes[finding.rule_code] = "hit"
     return findings

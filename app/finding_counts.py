@@ -15,6 +15,7 @@ from app.findings_model import (
     HUMAN_DISMISSED,
     HUMAN_UNREVIEWED,
     enrich_finding_row,
+    is_effective_finding,
     is_customer_formal_problem,
 )
 
@@ -58,10 +59,8 @@ def compute_counts_from_rows(rows: list[Mapping[str, Any]]) -> dict[str, int]:
     counts = dict(EMPTY_COUNTS)
     for raw in rows:
         item = enrich_finding_row(dict(raw))
-        # Skip superseded findings if flag present
-        if "is_current" in item and item.get("is_current") is not None:
-            if int(item.get("is_current") or 0) != 1:
-                continue
+        if not is_effective_finding(item):
+            continue
         counts["finding_total_count"] += 1
         machine = item.get("machine_status") or ""
         human = item.get("human_status") or HUMAN_UNREVIEWED

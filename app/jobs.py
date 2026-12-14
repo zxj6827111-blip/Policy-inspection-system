@@ -24,7 +24,7 @@ from app.domain import (
     ScanPhase,
 )
 from app.putuo_collector import PUTUO_QUERY_CONTRACT, PutuoDistrictCollector
-from app.repository import PAGE_LINK_CHECK_VERSION, Repository
+from app.repository import PAGE_LINK_CHECK_VERSION, Repository, refresh_job_counts
 from app.rules import WorkdayCalendar, evaluate_record
 from app.safety import SafetyController
 from app.snapshot_scan import (
@@ -622,6 +622,10 @@ class JobManager:
             latest = self.db.get_job(job_id)
             if not latest or latest["status"] != JobStatus.RUNNING:
                 return
+            self._sync_item_progress(job_id)
+            with self.db.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                refresh_job_counts(conn, job_id)
             self._validate_complete_coverage(job_id)
             completion_kind = "incremental" if job["mode"] == "incremental" else (job.get("completion_kind") or "full")
             self.db.update_job(
@@ -920,6 +924,13 @@ class JobManager:
         reason: str = "",
     ) -> None:
         record = inspection.record
+        if record is None and item.url:
+            with self.db.connect() as conn:
+                existing = conn.execute("SELECT id FROM policy_documents WHERE url=?", (item.url,)).fetchone()
+            if existing:
+                self.repo.note_unavailable(
+                    job_id, existing["id"], "collection_error" if detail_status == "exception" else "insufficient",
+                )
         self.repo.record_scan_item(
             job_id,
             item,
@@ -1357,8 +1368,6 @@ class JobManager:
         agency_rows = self.db.agency_rules(target.district)
         findings = evaluate_record(record, agency_rows, calendar, knowledge=self._knowledge_for_district(target.district))
         document_id = self.repo.save_record(job_id, record, findings)
-        if baseline_job_id and document_id is not None:
-            self.repo.reconcile_rectifications(job_id, document_id)
         detail_status = "checked_incomplete" if record.missing_metadata_fields else "checked_complete"
         reason = (
             "详情页表头字段不完整，已记录 META-001 并继续既有检查"
@@ -1402,8 +1411,7 @@ class JobManager:
         finding_delta: int = 0, current_url: str = "", generation_item_id: int | None = None,
     ) -> None:
         """generation 路径：每个 generation_item 只累加一次计数。"""
-        # 使用 job_events 记录已计数的 item id，简单用 generation_items.completed 状态保证幂等
-        # 这里直接累加；claim 保证每条只处理一次成功路径
+        # Counters derive from persisted result keys rather than claim attempts.
         self._advance_progress(
             job_id, district, item.page_number, item.item_index,
             skipped=skipped, finding_delta=finding_delta, current_url=current_url or item.url,
@@ -1536,8 +1544,6 @@ class JobManager:
             agency_rows = self.db.agency_rules(target.district)
             findings = evaluate_record(record, agency_rows, calendar, knowledge=self._knowledge_for_district(target.district))
             document_id = self.repo.save_record(job_id, record, findings)
-            if baseline_job_id and document_id is not None:
-                self.repo.reconcile_rectifications(job_id, document_id)
             detail_status = "checked_incomplete" if record.missing_metadata_fields else "checked_complete"
             reason = (
                 "详情页表头字段不完整，已记录 META-001 并继续既有检查"
@@ -1651,7 +1657,7 @@ class JobManager:
 
         增量只按当期列表建队列，这类文档永远不会被重开：既不能确认问题是否还在，
         也不能销号。这里挨个开一次详情页——还打得开的按本轮结果重判（复用同一套销号），
-        已经不成空壳/下线的才记销号，绝不把「本轮没扫到」当成整改。
+        空壳、下线、采集失败均保留原问题，只记缺证。
         """
         rows = self.repo.vanished_open_findings(job_id, target)
         if not rows:
@@ -1678,6 +1684,7 @@ class JobManager:
             except SafetyPause:
                 raise
             except Exception as exc:  # noqa: BLE001 — 单篇复验失败不该中断整批复验
+                self.repo.note_unavailable(job_id, int(row["document_id"]), "collection_error")
                 self.db.add_job_event(
                     job_id, "vanished_recheck_error", f"{type(exc).__name__}: {exc}"[:200], row["url"],
                 )
@@ -1691,8 +1698,8 @@ class JobManager:
                     "列表外文档复验：详情页已不展示该文件（无政策表头或已下线）",
                 )
                 self.db.add_job_event(
-                    job_id, "vanished_recheck_closed",
-                    f"已下架，未关闭问题记销号：{(row['title'] or '')[:40]}", row["url"],
+                    job_id, "vanished_recheck_insufficient",
+                    f"无法确认整改，保留原问题：{(row['title'] or '')[:40]}", row["url"],
                 )
                 continue
             record.district = target.district
@@ -1704,8 +1711,11 @@ class JobManager:
                 knowledge=self._knowledge_for_district(target.district),
             )
             document_id = self.repo.save_record(job_id, record, findings)
-            if baseline_job_id and document_id is not None:
-                self.repo.reconcile_rectifications(job_id, document_id)
+            with self.db.connect() as conn:
+                closed += conn.execute(
+                    "SELECT COUNT(*) FROM finding_transitions WHERE job_id=? AND document_id=? AND kind='closed'",
+                    (job_id, document_id),
+                ).fetchone()[0]
             for related in record.related_links:
                 self.repo.save_link_check(
                     job_id, document_id, await checker.check(related.kind, related.url, related)
@@ -1723,31 +1733,44 @@ class JobManager:
         )
 
     def _mark_exception_retest_success(self, job_id: int, finding_delta: int) -> None:
-        current = self.db.get_job(job_id)
-        if not current:
-            return
-        self.db.update_job(
-            job_id,
-            processed_count=int(current["processed_count"]) + 1,
-            skipped_count=max(0, int(current["skipped_count"]) - 1),
-            finding_count=int(current["finding_count"]) + finding_delta,
-        )
+        # Replacing an exception is not a second scan and not an extra finding delta.
+        self._sync_item_progress(job_id)
+
+    def _sync_item_progress(self, job_id: int, **cursor) -> None:
+        """Rebuild counters from durable observations, including interrupted retries."""
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                "SELECT examined_count,batch_examined_count FROM scan_jobs WHERE id=? AND deleted_at IS NULL",
+                (job_id,),
+            ).fetchone()
+            if not current:
+                return
+            rows = conn.execute(
+                """SELECT source_label, COUNT(*) AS total,
+                     SUM(detail_status IN ('checked_complete','checked_incomplete','no_header_pass')) AS processed
+                   FROM scan_item_results WHERE job_id=? AND NOT (page_number=0 AND item_index<0)
+                   GROUP BY source_label""", (job_id,),
+            ).fetchall()
+            by_source = {row["source_label"]: row["total"] for row in rows}
+            examined = sum(by_source.values())
+            processed = sum(row["processed"] for row in rows)
+            batch = current["batch_examined_count"] + max(0, examined - current["examined_count"])
+            values = dict(
+                examined_count=examined, batch_examined_count=batch, processed_count=processed,
+                skipped_count=examined - processed,
+                examined_by_district_json=json.dumps(by_source, ensure_ascii=False),
+                **cursor,
+            )
+            columns = ", ".join(f"{key}=?" for key in values)
+            conn.execute(f"UPDATE scan_jobs SET {columns} WHERE id=?", (*values.values(), job_id))
 
     def _advance_progress(
         self, job_id: int, district: str, page_number: int, item_index: int,
         *, skipped: bool, finding_delta: int = 0, current_url: str = ""
     ) -> None:
-        current = self.db.get_job(job_id)
-        examined_by_district = json.loads(current["examined_by_district_json"] or "{}")
-        examined_by_district[district] = int(examined_by_district.get(district, 0)) + 1
-        self.db.update_job(
+        self._sync_item_progress(
             job_id, current_url=current_url, current_page=page_number, current_item_index=item_index,
-            examined_count=int(current["examined_count"]) + 1,
-            batch_examined_count=int(current["batch_examined_count"]) + 1,
-            skipped_count=int(current["skipped_count"]) + (1 if skipped else 0),
-            processed_count=int(current["processed_count"]) + (0 if skipped else 1),
-            finding_count=int(current["finding_count"]) + finding_delta,
-            examined_by_district_json=json.dumps(examined_by_district, ensure_ascii=False),
             coverage_status="partial",
         )
 
