@@ -23,6 +23,7 @@ from app.domain import (
     SafetyPause,
     ScanPhase,
 )
+from app.jiangsu_policy import secondary_role
 from app.putuo_collector import PUTUO_QUERY_CONTRACT, PutuoDistrictCollector
 from app.repository import PAGE_LINK_CHECK_VERSION, Repository, refresh_job_counts
 from app.rules import EvaluatedFindings, WorkdayCalendar, evaluate_record
@@ -998,6 +999,8 @@ class JobManager:
             if not inspection.review_reason:
                 if not inspection.header_detected:
                     inspection.review_reason = "未核实原发政策表头，仅保留原页及关联证据，需人工复核"
+                elif secondary_role(inspection.record.title):
+                    inspection.review_reason = "解读或转载，不以原发件表头和日期规则判错"
                 elif not inspection.record.body_text.strip():
                     inspection.review_reason = "正文不可读或仅有附件，需人工复核"
         return inspection
@@ -1018,6 +1021,9 @@ class JobManager:
         if target.key == "suqian_szfwj" and not record.published_date:
             # 文号与独立落款仍可查；普通发文日期并非可靠公开时间，也不以列表日期补齐。
             inspection.review_reason = "缺少唯一可核实的公开时间，时效待人工核验，其他字段按现有证据检查"
+            return findings, "detail_review", inspection.review_reason
+        if findings.outcomes.get("JS-ORDER-002") in {"hit", "insufficient"} and "文号" in record.missing_metadata_fields:
+            inspection.review_reason = "正文有独立政府令号，页面文号栏为空，需核实栏目填报口径"
             return findings, "detail_review", inspection.review_reason
         if record.missing_metadata_fields:
             return findings, "checked_incomplete", "详情页表头字段不完整，已记录 META-001 并继续既有检查"

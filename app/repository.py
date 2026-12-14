@@ -221,6 +221,16 @@ class Repository:
             outcomes = _store_observations(
                 conn, job_id, document_id, scope, findings, now, hashlib.sha256(snapshot_json.encode()).hexdigest(),
             )
+            if isinstance(findings, EvaluatedFindings) and record.district in {"淮安市", "宿迁市"}:
+                payload = json.dumps(findings.regional_checks, ensure_ascii=False, sort_keys=True)
+                conn.execute(
+                    """INSERT INTO regional_policy_ledger(job_id,document_id,site_scope,snapshot_hash,checks_json,checks_hash)
+                       VALUES(?,?,?,?,?,?) ON CONFLICT(job_id,document_id) DO UPDATE SET
+                       site_scope=excluded.site_scope, snapshot_hash=excluded.snapshot_hash,
+                       checks_json=excluded.checks_json, checks_hash=excluded.checks_hash""",
+                    (job_id, document_id, scope, hashlib.sha256(snapshot_json.encode()).hexdigest(),
+                     payload, hashlib.sha256(payload.encode()).hexdigest()),
+                )
             prior_rows = [dict(row) for row in conn.execute(
                 f"""SELECT f.* FROM rule_findings f WHERE f.document_id=? AND f.job_id<=?
                     AND {EFFECTIVE_FINDING_SQL} AND {RECTIFIED_BY_LATER_SCAN}

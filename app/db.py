@@ -147,6 +147,16 @@ CREATE TABLE IF NOT EXISTS scan_job_documents (
     FOREIGN KEY(document_id) REFERENCES policy_documents(id)
 );
 
+CREATE TABLE IF NOT EXISTS regional_policy_ledger (
+    job_id INTEGER NOT NULL REFERENCES scan_jobs(id),
+    document_id INTEGER NOT NULL REFERENCES policy_documents(id),
+    site_scope TEXT NOT NULL,
+    snapshot_hash TEXT NOT NULL,
+    checks_json TEXT NOT NULL,
+    checks_hash TEXT NOT NULL,
+    PRIMARY KEY(job_id,document_id)
+);
+
 CREATE TABLE IF NOT EXISTS scan_item_results (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id INTEGER NOT NULL,

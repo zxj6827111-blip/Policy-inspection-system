@@ -12,7 +12,8 @@ from playwright.async_api import Browser, Page
 from app.collector import BrowserCollector, comparable_title, is_attachment_url
 from app.config import ScanTarget
 from app.domain import DetailInspection, ItemReviewRequired, PolicyListItem, PolicyRecord, RelatedLink, SafetyPause
-from app.rules import extract_authored_date, extract_declared_document_numbers
+from app.jiangsu_policy import regional_signature_date, secondary_role
+from app.rules import extract_declared_document_numbers
 from app.safety import SafetyController
 
 
@@ -128,7 +129,7 @@ async def extract_huaian_table_values(page: Page) -> dict[str, str]:
             value = clean_field(pair.get("value"))
             if label not in values:
                 values[label] = value
-            elif label in HUAIAN_METADATA_LABELS and comparable_title(values[label]) != comparable_title(value):
+            elif label in (*HUAIAN_METADATA_LABELS, "时效说明", "失效日期") and comparable_title(values[label]) != comparable_title(value):
                 raise ItemReviewRequired(f"淮安可见表头“{label}”的取值冲突", "detail_metadata")
     return values
 
@@ -473,6 +474,8 @@ class HuaianCollector(BrowserCollector):
             reasons.append("转载，需核对原发文件")
         elif not has_table:
             reasons.append("无可确认的原发文件表头")
+        elif sum(k in values for k in HUAIAN_METADATA_LABELS) < 2:
+            reasons.append("原发文件表头证据不足，单个标签不能确认模板")
         # Unrendered links carry manual_review in their own check_result. They
         # must not suppress independent, well-evidenced checks on the article.
         if reasons and any(not link.visible for link in links):
@@ -482,7 +485,8 @@ class HuaianCollector(BrowserCollector):
             source_id=clean_field(values.get("索引号")),
             source_site=self.target.label, issuing_agency=clean_field(values.get("发布机构")),
             page_document_number=clean_field(values.get("文号")),
-            published_date=published, authored_date=extract_authored_date(body_text, values.get("发布机构") or ""),
+            published_date=published, authored_date=regional_signature_date(body_text, values.get("发布机构") or ""),
+            effectiveness=clean_field(values.get("时效说明")),
             body_text=body_text, body_document_numbers=extract_declared_document_numbers(body_text),
             related_links=links, topic_category=clean_field(values.get("主题分类")),
             header_detected=header, missing_metadata_fields=[*missing, *invalid],
@@ -538,7 +542,7 @@ class HuaianCollector(BrowserCollector):
 
 def _is_interpretation(title: str) -> bool:
     name = comparable_title(title)
-    return bool(re.search(
+    return secondary_role(name) and not re.match(r"^[（(【\[]?(转载|转发自|转自)", name) or bool(re.search(
         r"一图读懂|(?:政策|图文|文字)解读(?:$|[:《(]|[A-Za-z0-9])|图解[《:：]|》的?解读", name
     ))
 

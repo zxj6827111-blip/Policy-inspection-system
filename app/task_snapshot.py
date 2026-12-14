@@ -235,3 +235,45 @@ def finding_rows(
         rows.append(enrich_finding_row(item))
     _attach_review_labels(conn, rows)
     return rows
+
+
+def regional_policy_checks(conn: sqlite3.Connection, job_id: int) -> list[dict]:
+    """Replay only rows sealed by the actual scan; never execute newer rules on an old export."""
+    items = conn.execute(
+        """SELECT i.document_id, i.target_key, i.source_label, i.title, i.url, i.detail_status, i.reason,
+                  ds.raw_json, l.checks_json, l.snapshot_hash, l.checks_hash, l.site_scope
+           FROM scan_item_results i JOIN scan_jobs j ON j.id=i.job_id AND j.deleted_at IS NULL
+           LEFT JOIN document_snapshots ds ON ds.job_id=i.job_id AND ds.document_id=i.document_id
+           LEFT JOIN regional_policy_ledger l ON l.job_id=i.job_id AND l.document_id=i.document_id
+           WHERE i.job_id=? AND (i.target_key GLOB 'huaian_*' OR i.target_key GLOB 'suqian_*')
+           ORDER BY i.target_key,i.page_number,i.item_index""", (job_id,),
+    )
+    results = []
+    for item in items:
+        raw = item["raw_json"] or ""
+        digest = hashlib.sha256(raw.encode()).hexdigest() if raw else ""
+        document = snapshot_fields(raw) if raw else {}
+        meta = dict(document_id=item["document_id"], source_site=item["source_label"],
+                    title=item["title"], url=item["url"], snapshot_sha256=digest)
+        payload = item["checks_json"] or ""
+        if (document.get("snapshot_status") == "available" and digest == item["snapshot_hash"]
+                and document["source_site"] == item["site_scope"] == item["source_label"]
+                and hashlib.sha256(payload.encode()).hexdigest() == item["checks_hash"]):
+            try:
+                checks = json.loads(payload)
+            except (TypeError, ValueError):
+                checks = []
+            fields = ("rule_code", "label", "status", "evidence", "reference_url", "advice")
+            if isinstance(checks, list) and checks and all(
+                isinstance(row, dict) and all(isinstance(row.get(k), str) for k in fields) for row in checks
+            ):
+                # Use the exact detail snapshot, not the current policy_documents entry or a list-title guess.
+                meta.update(title=document["title"], url=document["url"])
+                results.extend({**meta, **{k: row[k] for k in fields}} for row in checks)
+                continue
+        # A missing, legacy, unreadable or superseded observation is not a negative result.
+        reason = item["reason"] if item["detail_status"] in {"detail_review", "exception"} else ""
+        results.append(dict(**meta, rule_code="JS-COVERAGE", label="文件证据", status="未判定",
+                            evidence=reason or "无同任务同来源可验证核查记录，不能据此判定通过。",
+                            reference_url="", advice="补取原文与可核实字段，重新检查。"))
+    return results

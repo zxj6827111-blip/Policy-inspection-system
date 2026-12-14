@@ -15,6 +15,7 @@ from app.findings_model import (
     MACHINE_HINT,
     MACHINE_SUSPECTED,
 )
+from app import jiangsu_policy as js
 from app.knowledge.organizations import (
     OrgRecord,
     match_organization_by_name,
@@ -24,7 +25,7 @@ from app.rules_legacy_agency import legacy_agency_findings
 
 
 DOC_NUMBER_RE = re.compile(
-    r"([\u4e00-\u9fff]{1,12}(?:办|发|规|字|令)?)\s*[〔\[【(（]\s*(20\d{2}|19\d{2})\s*[〕\]】)）]\s*(\d{1,4})\s*号"
+    r"([\u4e00-\u9fff]{1,12}(?:办|发|规|字|令)?)\s*[〔﹝\[【(（]\s*(20\d{2}|19\d{2})\s*[〕﹞\]】)）]\s*(\d{1,4})\s*号"
 )
 DATE_RE = re.compile(r"((?:19|20)\d{2})\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{1,2})\s*日?")
 
@@ -43,6 +44,7 @@ RULE_VERSIONS = {
     "ORG-003": "1.0.0",
     "ORG-004": "1.0.0",
     "ORG-005": "1.0.0",
+    **dict.fromkeys(js.LABELS, "1.0.0"),
 }
 
 
@@ -51,7 +53,7 @@ def _clean_prefix(value: str) -> str:
 
 
 def normalize_document_number(value: str) -> str:
-    value = value.strip().replace("【", "〔").replace("】", "〕")
+    value = value.strip().replace("﹝", "〔").replace("﹞", "〕").replace("【", "〔").replace("】", "〕")
     value = value.replace("[", "〔").replace("]", "〕").replace("（", "〔").replace("）", "〕")
     value = re.sub(r"\s+", "", value)
     match = DOC_NUMBER_RE.search(value)
@@ -480,6 +482,7 @@ class EvaluatedFindings(list[Finding]):
         payload = json.dumps(asdict(record), ensure_ascii=False, sort_keys=True, default=str)
         self.input_hash = hashlib.sha256(payload.encode()).hexdigest()
         self.outcomes = dict.fromkeys(RULE_VERSIONS, "not_run")
+        self.regional_checks: list[dict] = []
 
 
 def _metadata_complete(record: PolicyRecord) -> bool:
@@ -512,14 +515,36 @@ def evaluate_record(
 ) -> list[Finding]:
     findings = EvaluatedFindings(record)
     outcomes = findings.outcomes
+    local = js.regional(record)
+    if local and (not record.header_detected or not record.body_text.strip() or js.secondary_role(record.title)):
+        return findings
+    audit = js.run_checks(record) if local else js.Audit()
+    findings.regional_checks = audit.rows
+    outcomes.update(audit.outcomes)
+    for code, outcome in audit.outcomes.items():
+        if outcome != "hit":
+            continue
+        # Distinct source controls are retained individually, not as several tasks for one issue.
+        rows = [v for v in audit.rows if v["rule_code"] == code and v["status"] == "待核"]
+        findings.append(_finding(
+            code, "地方核查线索", "medium", MACHINE_SUSPECTED,
+            f"{js.LABELS[code]}：{rows[0]['advice']}", page_value=record.page_document_number,
+            body_value="；".join(v["evidence"] for v in rows),
+            evidence="；".join(v["evidence"] + " " + (v["reference_url"] or record.url) for v in rows),
+            evidence_fields=[{"field_name": "本页", "raw_value": record.title, "source_url": record.url}]
+                + [{"field_name": v["label"], "raw_value": v["evidence"], "source_type": "mixed",
+                    "source_url": v["reference_url"] or record.url} for v in rows],
+        ))
     outcomes["META-001"] = "not_applicable" if not record.header_detected else "insufficient"
     # Only complete, actually populated fields can close a previous missing-header finding.
-    if _metadata_complete(record):
+    crossposted_order = bool(audit.order and record.issuing_agency != record.district + "人民政府")
+    if not crossposted_order and _metadata_complete(record):
         outcomes["META-001"] = "pass"
     outcomes["DOC-001"] = outcomes["DOC-002"] = outcomes["DOC-003"] = "insufficient"
     outcomes["DATE-001"] = outcomes["DATE-002"] = "insufficient"
-    if record.header_detected and record.missing_metadata_fields:
-        missing = "、".join(record.missing_metadata_fields)
+    missing_fields = [f for f in record.missing_metadata_fields if not (audit.order and f == "文号")]
+    if record.header_detected and missing_fields and not crossposted_order:
+        missing = "、".join(missing_fields)
         findings.append(
             _finding(
                 "META-001",
@@ -538,7 +563,7 @@ def evaluate_record(
             )
         )
 
-    page_number = normalize_document_number(record.page_document_number)
+    page_number = js.own_number(record.page_document_number) if local else normalize_document_number(record.page_document_number)
     # 正文中的一般文号多为“依据/收悉”的被引用文件。只有正文开头独立声明的
     # 文号才可与页面文号做严格一致性判断；无正文时保留显式传入值的兼容路径。
     body_numbers = (
@@ -547,7 +572,10 @@ def evaluate_record(
         else record.body_document_numbers
     )
 
-    if page_number and body_numbers:
+    if local and body_numbers and (not all(js.own_number(n) for n in body_numbers) or
+                                   re.search(r"^(?:附件|转发|抄送|依据|根据|参照)[：:]?$", record.body_text.splitlines()[0].strip())):
+        body_numbers = []
+    if page_number and body_numbers and not crossposted_order:
         normalized_body = [normalize_document_number(number) for number in body_numbers]
         if (
             record.body_text.strip() and len(normalized_body) == 1
@@ -587,7 +615,7 @@ def evaluate_record(
             )
 
     authored = record.authored_date
-    if authored and page_number:
+    if authored and page_number and not audit.date_conflict and not crossposted_order:
         match = DOC_NUMBER_RE.search(page_number)
         if (
             match and match.group(0) == page_number and int(match.group(2)) == authored.year
@@ -611,7 +639,7 @@ def evaluate_record(
                 )
             )
 
-    if authored and record.published_date:
+    if authored and record.published_date and not crossposted_order:
         if record.published_date < authored:
             findings.append(
                 _finding(
@@ -619,19 +647,28 @@ def evaluate_record(
                     "日期问题",
                     "high",
                     MACHINE_CONFIRMED_BY_RULE,
-                    "发布日期早于成文日期",
+                    "页面公开日期早于所列发文日期，需核对两字段及正文落款" if audit.date_conflict else "发布日期早于成文日期",
                     page_value=str(record.published_date),
                     body_value=str(authored),
-                    evidence=f"成文日期 {authored}；发布日期 {record.published_date}",
+                    evidence=(f"成文日期 {authored}；发布日期 {record.published_date}" +
+                              ("；" + next(row["evidence"] for row in audit.rows
+                                           if row["rule_code"] == "JS-DATE-003") if audit.date_conflict else "")),
                     confidence=0.95,
                     allow_customer_output=True,
                 )
             )
-        else:
+        elif not audit.date_conflict:
             dates_valid = not any("日期" in field or "时间" in field for field in record.missing_metadata_fields)
             if dates_valid:
                 outcomes["DATE-002"] = "pass"
-            days = calendar.count_between(authored, record.published_date)
+            try:
+                days = calendar.count_between(authored, record.published_date)
+            except (NotImplementedError, ValueError, OverflowError):
+                if not local:
+                    raise
+                days = -1  # Calendar years outside the provider's range are not attested.
+            if local and not calendar.provider and (record.published_date - authored).days > 20:
+                days = -1
             if dates_valid and 0 <= days <= 20 and (
                 calendar.provider or (record.published_date - authored).days <= 20
             ):
@@ -671,4 +708,15 @@ def evaluate_record(
 
     for finding in findings:
         outcomes[finding.rule_code] = "hit"
+    if local:
+        labels = {"META-001": "表头", "DOC-001": "正文声明与网页文号", "DOC-002": "文号年份与成文年",
+                  "DATE-001": "公开间隔", "DATE-002": "公开与成文顺序"}
+        checks = [f"{label}：{ {'pass':'一致或范围内','hit':'命中'}.get(outcomes[code],'未判定') }"
+                  for code, label in labels.items()]
+        findings.regional_checks.insert(0, dict(
+            rule_code="JS-COVERAGE", label="基础字段核查", status="分项记录",
+            evidence="；".join(checks) + f"。文号：{record.page_document_number or '未取得'}；"
+                     f"成文：{authored or '未取得'}；公开：{record.published_date or '未取得'}。",
+            reference_url="", advice="未判定不作通过；核实原件，规则命中及人工状态以问题明细为准。",
+        ))
     return findings
