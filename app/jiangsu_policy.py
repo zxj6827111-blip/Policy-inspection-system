@@ -208,7 +208,10 @@ def _orders(r: PolicyRecord, audit: Audit):
                    ref["url"], hit=mismatch, passed=not mismatch)
 
 
-_NEGATIVE = re.compile(r"废止|失效|失去效力|不再|原依据|原引用|原规定|取消|清理|修订|修正|修改|停止|替代|历史|原按|曾经|此前|不得|不能|并非|未依据|非依据")
+_NEGATIVE = re.compile(
+    r"废止|失效|失去效力|不再|原依据|原引用|原规定|取消|清理|修订|修正|修改|停止|替代|不得|不能|并非|未依据|非依据"
+    r"|过去|原来|历史|原按|以往|此前|当时|曾经|曾按|曾依|曾根|曾适用|原系|曾是|原先|原有|举例|示例|培训|样例|附录|案例|彼时"
+)
 _ACTIVE = re.compile(r"(?:根据|依据|按照|依照|遵照|执行|沿用|适用)(?:《[^《》]{2,130}》)?[（(：:]?$")
 
 
@@ -258,10 +261,17 @@ def _lifecycle(r: PolicyRecord, audit: Audit):
                 left = re.split(r"[。！？；]", text[max(0, m.start() - 180):m.start()])[-1]
                 right = re.split(r"[。！？；]", text[m.end():m.end() + 130])[0]
                 snippet = left + number + right
-                if (not _NEGATIVE.search(snippet)
-                        and (_ACTIVE.search(left) or re.match(r"^[)）]?(?:继续执行|仍有效|继续有效|仍适用)", right))):
+                stated_title = re.search(r"《([^《》]{2,130})》[(（]?$", left)
+                # A quoted title that contradicts the registered one is an identity ambiguity.
+                same_title = not stated_title or compact(stated_title[1]) == compact(title)
+                # "根据宿政…" is a verb followed by a complete number, while "新宿政…"
+                # is a different prefix even if a suffix says 仍有效. No substring matches.
+                active = _ACTIVE.search(left)
+                boundary = not left or left[-1] in "(（、:：,，》"
+                if (same_title and not _NEGATIVE.search(snippet)
+                        and (active or (boundary and re.match(r"^[)）]?(?:继续执行|仍有效|继续有效|仍适用)", right)))):
                     snippets.append(snippet)
-            after = bool(current and r.authored_date and not audit.date_conflict
+            after = bool(current and r.authored_date and str(r.authored_date.year) in current and not audit.date_conflict
                          and r.authored_date.isoformat() > catalog["start"]
                          and r.published_date and r.published_date >= r.authored_date)
             if snippets and after:
