@@ -47,6 +47,40 @@ def snapshot_fields(raw: str | None, *, body: bool = False) -> dict:
     return result
 
 
+def regional_link_reviews(conn: sqlite3.Connection, job_id: int) -> list[dict]:
+    """Only visible, unresolved links that still belong to this job's current regional snapshot."""
+    results = []
+    rows = conn.execute(
+        """SELECT lc.*, ds.raw_json FROM link_checks lc
+           JOIN document_snapshots ds USING (job_id, document_id)
+           WHERE lc.job_id=? AND lc.visible=1
+             AND (lc.result='review_required' OR lc.review_status='manual_review')
+             AND lc.document_id IN (
+                SELECT document_id FROM scan_item_results WHERE job_id=? AND document_id IS NOT NULL
+                AND (target_key GLOB 'huaian_*' OR target_key GLOB 'suqian_*')
+             )
+           ORDER BY lc.document_id,lc.id""", (job_id, job_id),
+    )
+    current = None
+    for row in rows:
+        if row["document_id"] != current:
+            current = row["document_id"]
+            try:
+                doc = json.loads(row["raw_json"])
+            except (ValueError, TypeError):
+                doc = {}
+            related = doc.get("related_links") if isinstance(doc, dict) else None
+            identities = {
+                tuple(str(link.get(key, "")) for key in ("kind", "url", "source_area", "source_page_url", "link_text"))
+                for link in (related if isinstance(related, list) else [])
+                if isinstance(link, dict) and link.get("visible", True)
+            }
+        if (row["link_kind"], row["original_url"], row["source_area"],
+                row["source_page_url"], row["link_text"]) in identities:
+            results.append({k: row[k] for k in row.keys() if k != "raw_json"})
+    return results
+
+
 # Historical rows were sometimes assigned a human status by projecting a
 # machine flag. Never rewrite those rows or let the flag prove its own origin.
 _REVIEW_NAMES = {

@@ -262,3 +262,37 @@ async def test_real_manager_resume_retest_projection_and_identical_input_increme
     assert not sources[ZC.key].retested
     assert len(sources[SZ.key].retested) == 3
     assert sources[ZC.key].opened == [0, 1, 2, 3] * 3
+
+    # An old link-check row for a different anchor must not count on the latest snapshot.
+    with db.connect() as conn:
+        source = conn.execute("SELECT * FROM link_checks WHERE job_id=?", (job,)).fetchone()
+    link = dict(kind="附件", url=source["original_url"], source_area=source["source_area"],
+                source_page_url=source["source_page_url"], link_text="已移除", result="review_required",
+                review_status="manual_review", error_type="access_restricted")
+    manager.repo.save_link_check(job, source["document_id"], link)
+    assert (await main.get_job(job))["link_review_count"] == 0
+    assert "关联待核" not in load_workbook(exporter.export_job(db, job)).sheetnames
+    link["link_text"] = "下载"
+    manager.repo.save_link_check(job, source["document_id"], link)
+    assert (await main.get_job(job))["link_review_count"] == 1
+    wb = load_workbook(exporter.export_job(db, job))
+    assert wb["关联待核"].max_row == 2 and wb["关联待核"]["G2"].value == "否"
+    assert wb["外链问题"].max_row == 1
+    rows = list(wb["全量明细"].values)[1:]
+    assert sum(row[23] for row in rows) == 1
+    assert any("关联链接 1 项待核" in row[26] for row in rows)
+    assert any("关联链接待核 1 项" in row[4] for row in list(wb["问题汇总"].values)[1:])
+
+
+def test_unverified_publication_blocks_date_only(tmp_path):
+    db = Database(tmp_path / "dates.db")
+    db.initialize()
+    manager = JobManager(db)
+    record = PolicyRecord(SZ.district, "发文日期≠公开日期", "https://www.suqian.gov.cn/test",
+                          source_id="索引", issuing_agency="市政府", page_document_number=NUMBER,
+                          authored_date=DAY, published_date=None, body_text=f"文号：{OLD}\n各单位：")
+    findings, status, reason = manager._evaluate_inspection(SZ, DetailInspection(record, True), WorkdayCalendar())
+    assert status == "detail_review" and "公开时间" in reason
+    assert findings.outcomes["META-001"] == "insufficient"
+    assert findings.outcomes["DATE-001"] == findings.outcomes["DATE-002"] == "insufficient"
+    assert [finding.rule_code for finding in findings] == ["DOC-001"]

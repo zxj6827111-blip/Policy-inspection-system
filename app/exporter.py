@@ -6,6 +6,7 @@ import re
 import sqlite3
 import threading
 import uuid
+from collections import Counter
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -19,7 +20,7 @@ from app.config import EXPORT_DIR, ensure_directories, resolve_target
 from app.db import Database
 from app.rules import DOC_NUMBER_RE, WorkdayCalendar, normalize_document_number
 from app.findings_model import EFFECTIVE_FINDING_SQL, is_customer_formal_problem
-from app.task_snapshot import UNKNOWN, finding_rows, snapshot_fields
+from app.task_snapshot import UNKNOWN, finding_rows, regional_link_reviews, snapshot_fields
 
 
 HEAD_FILL = PatternFill("solid", fgColor="1F4E78")
@@ -236,6 +237,8 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
                AND TRIM(COALESCE(source_area,''))!='' AND TRIM(COALESCE(source_page_url,''))!=''
                AND result IN ('broken','error') ORDER BY document_id,id"""
         )
+        link_reviews = regional_link_reviews(conn, job_id)
+        pending_by_doc = Counter(link["document_id"] for link in link_reviews)
         for link in links:
             attach(link, documents.get(link["document_id"], unverified))
             link["document_url"] = link.pop("url")
@@ -327,7 +330,7 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
 
         signature = _export_input_signature(
             job, findings=findings, documents=documents.values(), items=item_results,
-            actions=action_rows, links=links, transitions=closed_transitions, events=events,
+            actions=action_rows, links=links, link_reviews=link_reviews, transitions=closed_transitions, events=events,
             archive=archive_rows_raw, duplicates=duplicate_rows_raw, reconciliation=recon_rows_raw,
             reading=reading_rows_raw, media=media_rows_raw, interpretation=interp_rows_raw,
             rectifications=rect_rows_raw,
@@ -418,6 +421,7 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
         totals_by_district.setdefault(source, int(job["estimated_total"]))
         examined_by_district.setdefault(source, int(job["examined_count"]))
     local_coverage = {}
+    pending_by_source = Counter(documents[r["document_id"]]["source_site"] for r in link_reviews)
     for entry in item_results:
         if not str(entry.get("target_key") or "").startswith(("huaian_", "suqian_")):
             continue
@@ -447,7 +451,11 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
             source_processed = counts["checked"]
             source_skipped = max(source_examined - source_processed, 0)
             label = f"列表{coverage_label}；详情待核 {counts['review']} 条"
-            if (counts["review"] or source_remaining or coverage_label != "完整") and source_categories == [("无已发现问题", 0)]:
+            if pending_by_source[source]:
+                label += f"；关联链接待核 {pending_by_source[source]} 项"
+            if (counts["review"] or pending_by_source[source] or source_remaining or coverage_label != "完整") and (
+                source_categories == [("无已发现问题", 0)]
+            ):
                 source_categories = [("暂无正式问题，仍有待核", 0)]
         for category, count in source_categories:
             summary_rows.append((
@@ -546,6 +554,10 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
         if item_result["header_detected"] is None or item_result["detail_status"] == "exception":
             header_state = "未知"
         position = item_result["item_index"]
+        reason = item_result["reason"]
+        pending_links = pending_by_doc[item_result["effective_document_id"]]
+        if pending_links:
+            reason += f"；关联链接 {pending_links} 项待核（非已确认问题，详见关联待核）"
         all_rows.append((
             item_result["source_label"], item_result["channel_id"], item_result["page_number"],
             position + 1 if position is not None else None, _excel_date(item_result["listed_date"]), item_result["title"],
@@ -553,7 +565,7 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
             authored, item_result["page_document_number"], published, item_result["issuing_agency"],
             "、".join(missing_fields), workdays, time_status, number_type, number_year, number_index, combined,
             issue_codes, issue_details, len(doc_findings), status_names.get(item_result["detail_status"], item_result["detail_status"]),
-            item_result["baseline_job_id"] or "", item_result["reason"],
+            item_result["baseline_job_id"] or "", reason,
             "" if "/zcwjk/unresolved/" in item_result["url"] else item_result["url"],
         ))
         for problem in doc_findings:
@@ -578,6 +590,19 @@ def _export_job_locked(db: Database, job_id: int) -> Path:
         ["来源 Sheet", "栏目 ID", "标题", "索引号", "缺失/无效字段", "处理结果", "处理说明", "链接"],
         metadata_rows,
     )
+
+    if link_reviews:
+        # 待核不是确认断链。未判定的目标 URL 不附可点击链接；仅回到采集原页。
+        def text_cell(value):
+            return "'" + value if value.startswith("=") else value
+
+        _write_sheet(
+            workbook, "关联待核",
+            ["文件标题", "类型", "原页区域", "链接文字", "待核目标", "待核原因", "是否客户正式问题", "原页链接"],
+            [(text_cell(documents[row["document_id"]]["title"]), row["link_kind"], row["source_area"],
+              text_cell(row["link_text"]), text_cell(row["original_url"]), text_cell(row["error_type"] or "尚未核实"),
+              "否", documents[row["document_id"]]["url"]) for row in link_reviews],
+        )
 
     # 增量复查后「上期报过、本期不再命中」的问题。没有这张表，「问题不见了」
     # 就分不清是真整改还是本轮根本没重开详情。

@@ -32,7 +32,7 @@ from app.config import (
 )
 from app.db import Database, utc_now
 from app.exporter import export_job
-from app.task_snapshot import REVIEW_COUNT_HELP, attach_review_counts, finding_rows
+from app.task_snapshot import REVIEW_COUNT_HELP, attach_review_counts, finding_rows, regional_link_reviews
 from app.putuo_body import clean_putuo_body_text
 from app.findings_model import (
     EFFECTIVE_FINDING_SQL,
@@ -535,9 +535,11 @@ async def get_job(job_id: int, _user: CurrentUser = Depends(require_login)):
                AND NOT (page_number=0 AND item_index<0)
                AND detail_status IN ('detail_review','exception')""", (job_id,),
         ).fetchone()[0]
+        payload["link_review_count"] = len(regional_link_reviews(conn, job_id))
         payload["list_coverage_status"] = payload["coverage_status"]
         payload["detail_coverage_status"] = (
-            "review_required" if payload["detail_review_count"] else payload["coverage_status"]
+            "review_required" if payload["detail_review_count"] or payload["link_review_count"]
+            else payload["coverage_status"]
         )
         payload.update(compute_counts_from_rows([dict(r) for r in rows]))
         attach_review_counts(conn, [payload])
