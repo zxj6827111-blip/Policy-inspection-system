@@ -352,3 +352,20 @@ def test_legacy_snapshot_is_read_only_not_absence_proof(setup):
         assert con.execute("SELECT COUNT(*) FROM scan_jobs").fetchone()[0]==1
         con.execute("UPDATE policy_documents SET title='非归档标题'")
     assert c.get(BASE+"/batches/1").json()==report
+
+
+@pytest.mark.real_auth
+def test_two_city_rehearsal_and_closure_in_one_workspace(setup):
+    db,auth=setup
+    admin,operator,review=map(auth,["admin","operator","reviewer"])
+    for pid,city in enumerate(TARGETS,1):
+        p,first,second=specimen(city,pid)
+        assert admin.post(BASE+"/projects",json=p).status_code==200
+        for packet,expected in ((first,1),(second,0)):
+            result=submit(operator,packet)
+            sign(review,result)
+            for scope in ("formal","all"):
+                book=export(review,result["id"],scope)
+                assert len(book["客户正式问题"])==expected+1
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM city_cases WHERE status='closed'").fetchone()[0]==2

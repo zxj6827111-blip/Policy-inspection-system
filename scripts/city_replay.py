@@ -53,7 +53,7 @@ def mirrored(row, city="淮安市", *, external=False):
 def capture(project, key, stage, rows, shift=0):
     s = Project.model_validate(project).registry[key]
     stamp = (datetime.fromisoformat("2026-01-02T08:00:00+08:00")
-             +timedelta(hours=stage,days=shift)).isoformat()
+             +timedelta(hours=stage,days=shift,minutes=5 if project["city"]=="宿迁市" else 0)).isoformat()
     channel = SCAN_TARGETS[key].channel_id if key in SCAN_TARGETS else ""
     token = f"{project['target']}-{key}-{stage}-{shift}"
     listing = [dict(id=x["id"], title=x["title"], url=x.get("url")) for x in rows]
