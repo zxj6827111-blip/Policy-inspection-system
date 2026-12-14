@@ -192,6 +192,9 @@ class Link(Input):
 class Entry(Input):
     raw_html: str | None = Field(default=None, max_length=4000000)
     _parsed_html: bool = PrivateAttr(default=False)
+    _pub_error: str = PrivateAttr(default="")
+    _raw_dates: list[str] = PrivateAttr(default_factory=list)
+    _parse_error: str = PrivateAttr(default="")
     id: Key
     title: Text
     url: Text | None = None
@@ -238,6 +241,7 @@ class Entry(Input):
 
 
 class Listing(Input):
+    raw_fields: dict[str, str] = Field(default_factory=dict, max_length=12)
     id: Key
     title: Text
     url: Text | None = None

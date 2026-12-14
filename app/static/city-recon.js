@@ -92,7 +92,7 @@ async function renderCityReconciliation(selected = null) {
       <div class="cr-stats"><span>应核 <b>${report.due}</b></span>${Object.entries(report.counts).map(([s,n])=>`<span>${e(s)} <b>${n}</b></span>`).join('')}</div>
       <details><summary>上批对照 · 本批未见 ${report.absent_since.length} 件（不推定撤下或销号）</summary>
         ${report.absent_since.map(r=>'<p>'+link(r.url,r.title)+'</p>').join('') || '无待追溯记录'}</details>
-      <details><summary>三阶段取证 · ${report.coverage.filter(s=>!s.complete).length} 处范围缺口</summary>
+      <details><summary>三阶段取证 · 不完整目录 ${report.coverage.filter(s=>!s.complete).length} 处 · 批次限制 ${report.gaps.length} 条</summary>
         ${report.coverage.map(s=>`<p><b>${e(stages[s.stage])}</b> · ${link(s.url,s.name)} 归档 ${s.unique}/${e(s.declared??'未知')} 行，${s.pages} 页 · ${e(s.observed)}<br>
         ${e(s.reasons.join('；')||'目录证据完整')}<br><small>${e(s.query)} · ${e(s.receipt)} · ${e(s.digest)}</small></p>`).join('')}
         <p>${e(report.gaps.join('；'))}</p><p>批次摘要 ${e(report.digest)} · 提交人 ${e(report.submitted)}</p>
@@ -120,7 +120,8 @@ async function renderCityReconciliation(selected = null) {
       const a=f.entry;
       return `<article><b>${e(a.role)} · ${e(f.source_name)}</b>
         <p>${link(a.url,a.title)} ${a.final_url?link(a.final_url,'跳转后页面'):''}</p>
-        <p>${e(f.name)} ${e(a.number)} · 成文 ${e(a.authored)} · 页面公开 ${e(a.published)} · 本批观察 ${e(f.seen)}</p>
+        <p>${e(f.name)} ${e(a.number)} · 成文 ${e(a.authored)} · 登记公开 ${e(a.published)} · 取证 ${e(f.seen)} · 回执 ${e(f.receipt_time)}</p>
+        <p>原页日期 ${e((f.raw_dates||[]).join(" / "))} ${e(f.publication_problem||"")}</p>
         <p>${e(f.missing || f.conflict || '身份资料一致')} · ${e(f.receipt)} · 第 ${f.page} 页第 ${f.position+1} 行</p>
         <details><summary>原件、附件、解读与时效证据</summary><pre>${e(a.main_file?a.main_text:a.text)}</pre>
         ${f.checks.map(c=>`<p>${e(c.label)} · ${e(c.status)} · ${e(c.evidence)}<br>${e(c.advice)}</p>`).join('')}
@@ -156,9 +157,9 @@ async function renderCityReconciliation(selected = null) {
       const rows=report.rows.filter(r=>tests.every(s=>values(r,s.dataset.field).includes(s.value)));
       const part=rows.slice(page*25,(page+1)*25);
       $('#cr-list').innerHTML=`<div class="table-wrap"><table class="mini"><thead><tr>
-        <th>发文层级</th><th>主办机关</th><th>本件标题及文号</th><th>原发渠道</th><th>市库状态</th><th>核验时间</th><th>证据</th></tr></thead>
+        <th>发文层级</th><th>主办机关</th><th>本件标题及文号</th><th>原发渠道</th><th>市库状态</th><th>批次截止 / 目录复核</th><th>证据</th></tr></thead>
         <tbody>${part.map((r,i)=>`<tr><td>${e(r.tier)}</td><td>${e(r.issuer)}</td><td>${e(r.title)}<br><small>${e(r.number)} · ${e(r.version)} · ${e(r.priority)}</small></td>
-        <td>${e(r.origin)}</td><td><strong>${e(r.issue||r.status)}</strong></td><td>${e(fmtTime(r.seen))}</td>
+        <td>${e(r.origin)}</td><td><strong>${e(r.issue||r.status)}</strong></td><td>${e(fmtTime(r.seen))}<br>${e(r.target_observed||"未核")}</td>
         <td><button class="btn btn-sm" data-cr-detail="${i}">对照</button></td></tr>`).join('')}</tbody></table></div>
         <div class="cr-actions"><span>筛选 ${rows.length} 条 · 第 ${page+1} 页</span><button id="cr-prev" class="btn btn-sm" ${!page?'disabled':''}>上一页</button>
         <button id="cr-next" class="btn btn-sm" ${(page+1)*25>=rows.length?'disabled':''}>下一页</button></div>`;

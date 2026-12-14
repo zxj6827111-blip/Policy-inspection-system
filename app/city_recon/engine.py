@@ -31,6 +31,7 @@ def _collect(project, batch):
                 if s.role == "aggregate":
                     blocked.append(f"{name}缺 {s.name}")
         times = []
+        bodies = {}
         for cap in caps:
             if cap.receipt in receipts:
                 blocked.append("采集回执复用，复核不独立")
@@ -43,6 +44,16 @@ def _collect(project, batch):
                 if row["role"] in {"aggregate", "origin"}:
                     blocked.append("市库、原发和补核须独立按序执行")
             for page in cap.pages:
+                if row["role"] == "aggregate" and page.response_sha and page.rows:
+                    # An identical *whole response* cannot attest two filters. Sharing an
+                    # individual policy in separately attested lists is fine.
+                    other = bodies.setdefault(page.response_sha, row)
+                    if other["source"] != cap.source:
+                        problem = "市库不同栏目复用了同一目录响应，须独立核对筛选条件"
+                        other["complete"] = False
+                        other["reasons"].append(problem)
+                        row["reasons"].append(problem)
+                        blocked.append(problem)
                 if page.request_id in requests:
                     row["reasons"].append("访问编号复用")
                     blocked.append("重复读取同一访问记录")
@@ -135,6 +146,9 @@ def _decide(project, batch, main, origins, group, candidates, book, blocked):
         return "未核验", main["missing"], False, False
     if main["conflict"] or not verified:
         return "待核实", main["conflict"] or "版本未确认", False, False
+    metadata = [f["publication_problem"] for f in origins + relevant if f["publication_problem"]]
+    if metadata:
+        return "待核实", "；".join(dict.fromkeys(metadata)), False, False
     if not origins:
         return "反向核查", "市库条目未核到独立同版原发页；须查代发、迁移或版本，不判未公开", False, False
     org = project.orgs[main["agency"]]
@@ -163,6 +177,10 @@ def _decide(project, batch, main, origins, group, candidates, book, blocked):
                            for x in city_candidates)
     if conflicting_body:
         return "待核实", "同机关、文号及版次存在不同正文或冲突页面；不按标题择一", True, False
+    if any(x["entry"][k] for x in origins + relevant for k in ("repealed", "amended", "expired")) or any(
+        marker in (x["entry"][field] or "") for x in origins + relevant
+        for field in ("state","listed_state") for marker in ("撤下","失效","废止","过期","已修改")):
+        return "待核实", "同版存在修改、废止或失效线索，须核处置依据，不能自动报缺或销号", True, False
     if copies:
         valid = [x for x in copies if x["entry"]["category"] == row["category"]]
         if not valid:
@@ -187,16 +205,30 @@ def _decide(project, batch, main, origins, group, candidates, book, blocked):
                         for x in city_candidates)):
             return "版本未同步", "仅有经更正依据确认的旧版，须单独更新版本；非整件缺失", True, False
         return "待核实", "存在同号、近题、异地、错链或版本候选，未能排除；不能按市库漏收处理", True, False
-    if any(row[k] for k in ("repealed", "amended", "expired")):
-        return "待核实", "有处置或时效线索，须核处置依据与本期义务", True, False
     if not (project.review_after and project.approval and project.freshness_seconds):
         return "待确认项目时点", "尚无批准观察窗、新鲜度或确认编号；不自动设为零天", True, False
     if clock(batch.cutoff) < clock(project.review_after):
         return "等待同步", "尚未到批准核验时点 " + project.review_after, True, False
     if hard:
         return "未核验", "；".join(dict.fromkeys(hard)), True, False
-    seen = book["recheck", key]["observed"]
+    seen = book["recheck", key]["fetched_until"]
     return "确认未同步", f"截至 {seen}，两次独立完整目录均未见同版；仅按项目标准，不判责任归属。", True, False
+
+
+def _observation_windows(origins, book):
+    # Count page acquisition, not the time the operator issued a receipt. The entire municipal
+    # footprint supports an absence; only this version’s independent issuers count as origins.
+    sources = {o["source"] for o in origins}
+    windows = {}
+    for (phase, key), cap in book.items():
+        if (phase == "originals" and key not in sources) or not cap["fetched_until"]:
+            continue
+        if cap["role"] not in {"origin", "aggregate"} or not cap["live_observation"]:
+            continue
+        times = windows.setdefault(phase, dict(start=cap["began"], end=cap["fetched_until"]))
+        times["start"] = min(times["start"], cap["began"], key=clock)
+        times["end"] = max(times["end"], cap["fetched_until"], key=clock)
+    return windows
 
 
 def reconcile(project: Project, batch: Batch):
@@ -231,6 +263,9 @@ def reconcile(project: Project, batch: Batch):
                          version=x["version"], published=x["published"], authored=x["authored"],
                          origin="、".join(dict.fromkeys(p["source_name"] for p in origins)) or "原发待核",
                          url=x["url"], target=project.registry[project.target].name, seen=batch.cutoff,
+                         target_observed=book.get(("recheck", project.target), {}).get("fetched_until"),
+                         phase_times=_observation_windows(origins, book),
+                         primary_date_conflict=bool(principal["publication_problem"]),
                          due=due, issue=issue, advice=ACTION if issue else reason, may_close=may_close,
                          pages=members, principal=principal["index"], candidates=[p["index"] for p in candidates],
                          queries=queries, roles=sorted({p["entry"]["role"] for p in group})))

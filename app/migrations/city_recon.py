@@ -22,6 +22,12 @@ CREATE TABLE IF NOT EXISTS city_receipts (
 CREATE TABLE IF NOT EXISTS city_watermarks (
   duty TEXT PRIMARY KEY, checked TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS city_observations (
+  duty TEXT NOT NULL, batch_id INTEGER NOT NULL REFERENCES city_batches(id),
+  phase TEXT NOT NULL, acquired TEXT NOT NULL, published TEXT,
+  PRIMARY KEY(duty,phase,batch_id)
+);
+CREATE INDEX IF NOT EXISTS city_observations_clock ON city_observations(duty,phase,acquired);
 CREATE TABLE IF NOT EXISTS city_cases (
   duty TEXT PRIMARY KEY, city TEXT NOT NULL, purpose TEXT NOT NULL, opened TEXT NOT NULL,
   last_seen TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('open','closed')),
@@ -43,7 +49,7 @@ def migrate(conn):
     for stmt in SCHEMA.split(";"):
         if stmt.strip():
             conn.execute(stmt)
-    for table in ("city_batches", "city_projects", "city_events", "city_reviews", "city_receipts"):
+    for table in ("city_batches", "city_projects", "city_events", "city_reviews", "city_receipts", "city_observations"):
         for action in ("DELETE", "UPDATE"):
             conn.execute(f"""CREATE TRIGGER IF NOT EXISTS immutable_{table}_{action}
                          BEFORE {action} ON {table} BEGIN

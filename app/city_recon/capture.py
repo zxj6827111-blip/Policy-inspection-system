@@ -121,7 +121,7 @@ def _inspect(project, source, row, observed, aliases, capture):
     others = [aliases.get(compact(name)) for name in row.coissuers]
     text = row.main_text if row.main_file else row.text
     doc = _document(project, source, row, text)
-    unavailable = _document_path(project, source, row)
+    unavailable = row._parse_error or _document_path(project, source, row)
     valid_roles = {"origin": {"原发", "转载"}, "mirror": {"转载"}, "province": {"省库"},
                    "aggregate": {"外链", "收录"}}
     if row.role not in valid_roles[source.role]:
@@ -130,6 +130,9 @@ def _inspect(project, source, row, observed, aliases, capture):
         unavailable = unavailable or "列表访问受限、许可不明或缓存"
     if row.first_seen and clock(row.first_seen) > observed:
         unavailable = unavailable or "首次观察晚于取证"
+    if row.first_seen and ((row.published and clock(row.first_seen) < clock(row.published))
+                           or (row.authored and clock(row.first_seen).date() < row.authored)):
+        unavailable = unavailable or "首次观察早于成文或公开，时点冲突"
     if row.published and (clock(row.published) > observed or
                           (row.authored and row.authored > clock(row.published).date())):
         unavailable = unavailable or "公开日期晚于取证或成文日倒置"
@@ -165,6 +168,7 @@ def _inspect(project, source, row, observed, aliases, capture):
                 kind=org.kind if org else "待确认", joint=[dict(key=a.key, name=a.name, tier=a.tier)
                 for a in others if a], number_key=normalized, title_key=title_key(row.title),
                 version_id=sha(identity_parts) if not (unavailable or identity) else None,
+                publication_problem=row._pub_error, raw_dates=row._raw_dates,
                 missing=unavailable, conflict=identity, content_sha=content, checks=analysis)
 
 
@@ -195,7 +199,7 @@ def inspect(project: Project, cap: Capture, stage: str, at: str):
         addresses.add(HUAIAN_API_URL)
     if cap.source == "suqian_zcwj":
         addresses.add(SUQIAN_LIST_URL)
-    rows, page_hashes, requests = set(), set(), set()
+    rows, page_hashes, requests, urls = set(), set(), set(), set()
     for i, page in enumerate(cap.pages, 1):
         page_reason = ""
         if project.purpose == "项目核查" and not page._parsed_list:
@@ -230,15 +234,22 @@ def inspect(project: Project, cap: Capture, stage: str, at: str):
         for j, row in enumerate(page.rows):
             if row.id in rows:
                 reasons.append(f"重复目录身份 {row.id}")
+            url = urlsplit(row.url or "")._replace(fragment="").geturl()
+            if url and url in urls:
+                reasons.append("同一详情地址对应多条目录记录，不能当作独立覆盖")
+            urls.add(url)
             rows.add(row.id)
-            info = _inspect(project, source, row, observed, aliases, cap)
+            fetched = min(observed, clock(page.fetched)) if page.fetched else observed
+            info = _inspect(project, source, row, fetched, aliases, cap)
+            info["raw_fields"] = (page.listing[j].raw_fields if page.listing and j<len(page.listing) else {})
             if page_reason or cap.channel != expected:
                 info.update(missing=page_reason or "频道待核", version_id=None, tier="待确认")
             entries.append(dict(**info, entry=row.model_dump(mode="json"), receipt=cap.receipt,
-                                stage=stage, seen=cap.observed, page=i, position=j))
+                                stage=stage, seen=page.fetched, receipt_time=cap.observed, page=i, position=j))
     if cap.declared != len(rows) or len(rows) != len(entries):
         reasons.append("声明总数与唯一目录行不一致")
-    unresolved = Counter(x["missing"] or x["conflict"] for x in entries if not x["version_id"])
+    unresolved = Counter(x["missing"] or x["conflict"] or x["publication_problem"]
+                         for x in entries if not x["version_id"] or x["publication_problem"])
     if unresolved:
         reasons.append(f"未还原或身份不明 {sum(unresolved.values())} 件：" + "、".join(sorted(unresolved)[:3]))
     directory = sha(sorted(sha([p["entry"]["id"], p["entry"]["url"], p["entry"]["title"],
@@ -246,6 +257,10 @@ def inspect(project: Project, cap: Capture, stage: str, at: str):
                            for p in entries))
     return entries, dict(stage=stage, source=source.key, name=source.name, role=source.role,
                          url=source.url, declared=cap.declared, pages=len(cap.pages),
+                         fetched_until=max((clock(p.fetched).isoformat() for p in cap.pages if p.fetched),
+                                           key=clock,default=None),
+                         live_observation=not cap.cached and cap.mode!="historical" and cap.access=="ok"
+                         and cap.robots=="allowed" and all(p.http==200 for p in cap.pages),
                          unique=len(rows), unresolved=sum(unresolved.values()), observed=cap.observed,
                          query=cap.query, channel=cap.channel, receipt=cap.receipt, directory=directory,
                          digest=sha(cap), complete=not reasons, reasons=list(dict.fromkeys(reasons))[:40])

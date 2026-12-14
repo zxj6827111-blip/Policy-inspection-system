@@ -73,7 +73,7 @@ def adapt(source: Source, receipt: Transcript):
                 raise ValueError("详情不得改写原始目录号、入口或题名")
             if "/unresolved/" in (item.url or ""):
                 detail = {}
-            rows.append(Entry(**item.model_dump(), **detail))
+            rows.append(Entry(**item.model_dump(exclude={"raw_fields"}), **detail))
         values.append(Page(page=raw.number,last=raw.last,request_id=raw.request_id,
                            request_url=raw.request_url,http=raw.status,fetched=raw.fetched,
                            raw_directory=raw.response if parsed else None,response_sha=sha(raw.response),

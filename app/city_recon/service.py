@@ -89,6 +89,14 @@ def build(conn, batch: Batch, user):
     urls = {r["url"] for r in old if r["url"]}
     prior = {r["url"]:r for r in old if r["url"] and r["status"] in {"待核实","未核验","等待同步","待确认项目时点"}}
     for row in proof["rows"]:
+        if row["version_id"] and (row["issue"] or row["may_close"]):
+            prior_date = _publication(conn, row["key"])
+            if prior_date and clock(prior_date) != clock(row["published"]):
+                proof["counts"][row["status"]] -= 1
+                proof["counts"]["待核实"] += 1
+                reason = "同版原发公开时间与先前核验记录不同，须核实更正依据，不能自动报缺或销号"
+                row.update(status="待核实", issue="", may_close=False, reason=reason, advice=reason,
+                           primary_date_conflict=True)
         row["priority"] = ("上批待核" if row["url"] in prior else "仍需跟踪" if row["key"] in keys
                            else "版本或身份变化" if row["url"] in urls else "本批新见")
     proof["previous_id"] = previous["id"] if previous else None
@@ -97,7 +105,7 @@ def build(conn, batch: Batch, user):
     if batch.mode == "incremental":
         proof["rows"].sort(key=lambda r: r["priority"] == "仍需跟踪")
     proof.update(legacy=legacy, project=raw, standard_digest=stored["digest"],
-                 capture=batch.model_dump(mode="json"), engine="city-reconciliation/1")
+                 capture=batch.model_dump(mode="json"), engine="city-reconciliation/1.1")
     body = dump(proof)
     digest = sha(body)
     try:
@@ -135,6 +143,45 @@ def _add_event(conn, duty, num, user, action, note):
                  (duty, num, user.username, action, note, utc_now()))
 
 
+def _publication(conn, duty):
+    rec = conn.execute("""SELECT published FROM city_observations
+        WHERE duty=? AND phase='originals' AND published IS NOT NULL ORDER BY batch_id LIMIT 1""",
+        (duty,)).fetchone()
+    if rec:
+        return rec["published"]
+    # Existing frozen cases predate the precise event log. Never overwrite them to backfill.
+    case = conn.execute("SELECT first_batch FROM city_cases WHERE duty=?", (duty,)).fetchone()
+    if case:
+        _, old = _frozen(conn, "city_batches", case["first_batch"])
+        return next((r["published"] for r in old["rows"] if r["key"]==duty), None)
+    return None
+
+
+def _record_times(conn, report, row, prior):
+    duty = row["key"]
+    decisive = row["issue"] or row["may_close"]
+    phases = row["phase_times"]
+    last = dict(conn.execute("""SELECT phase,MAX(acquired) FROM city_observations
+                                WHERE duty=? GROUP BY phase""", (duty,)).fetchall())
+    if decisive:
+        # Also check inside the signing transaction: another reviewer may have signed since build.
+        published = _publication(conn, duty)
+        if published and clock(row["published"]) != clock(published):
+            raise HTTPException(409,"同版公开时间有变化，请先核实更正依据")
+        if set(phases) != {"baseline","originals","recheck"}:
+            raise HTTPException(409,"未取得三阶段的实际采集时间，不改变事项")
+    for phase, window in phases.items():
+        # Non-decisive rows must not advance the case cutoff by replaying an old observation.
+        # On migration an old cutoff is a conservative upper bound, not a proven observation.
+        bound = last.get(phase) or (prior["checked"] if prior and not last else None)
+        if bound and clock(window["start"]) <= clock(bound):
+            raise HTTPException(409,"同一事项的取证倒序、重叠或同刻，变更截止时间不能替代重新取证")
+    for stage, times in phases.items():
+        stamp = row["published"] if stage == "originals" and decisive else None
+        conn.execute("INSERT INTO city_observations VALUES(?,?,?,?,?)",
+                     (duty, report["id"], stage, clock(times["end"]).isoformat(), stamp))
+
+
 def _update_case(conn, report, row, user):
     duty, num, when = row["key"], report["id"], report["cutoff"]
     case = conn.execute("SELECT * FROM city_cases WHERE duty=?", (duty,)).fetchone()
@@ -142,6 +189,7 @@ def _update_case(conn, report, row, user):
     if stamp and clock(when) <= clock(stamp["checked"]):
         raise HTTPException(409, "同一事项已有更新核验记录，请勿倒序签收")
     if row["version_id"]:
+        _record_times(conn, report, row, stamp)
         conn.execute("""INSERT INTO city_watermarks(duty,checked) VALUES(?,?)
                      ON CONFLICT(duty) DO UPDATE SET checked=excluded.checked""", (duty, when))
     if case and clock(when) <= clock(case["last_seen"]):
@@ -172,6 +220,8 @@ def sign(conn, num, payload, user):
     if report["submitted"] == user.username:
         raise HTTPException(403, "须由另一账号独立核签")
     if payload.decision == "accept":
+        if report.get("engine") != "city-reconciliation/1.1":
+            raise HTTPException(409, "旧版未签收的证据缺少时间核验，请重新取证；已签历史保持原样")
         scope = report["project"]
         if scope["purpose"] == "项目核查" and os.getenv("POLICY_CITY_PROJECTS") != "1":
             raise HTTPException(403, "已停用项目写入")

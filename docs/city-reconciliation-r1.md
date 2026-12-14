@@ -17,7 +17,7 @@
 ```sh
 python -B -m scripts.city_replay --out /tmp/city-recon-new
 # 如有 R4.2 已归档公开样本，换全新输出目录后增加 --fixtures "/path/to/replay-fixtures.zip"
-python -B -m pytest -q tests/test_city_recon.py tests/test_city_recon_flow.py
+python -B -m pytest -q tests/test_city_recon*.py
 node --check app/static/app.js
 node --check app/static/city-recon.js
 ```
@@ -35,10 +35,16 @@ node --check app/static/city-recon.js
 - `runner.parse_directory` 直接消费淮安三栏原响应 JSON、宿迁汇集库 JSONP（只解析、不执行脚本）、政府文件栏分页 HTML。复用 R4.2 列表记录转换器。独立原站采用由获准适配器生成的 `{source,page,total,pages,items:[{id,title,url}]}` 冻结目录。详情必须按稳定 ID 逐条对应；原件包保留原始响应摘要、文字与入口，网页原始字节由授权采集端另行归档，不把执行代码放入库。未映射、证据不符或有疑义的行不能人为丢弃。表头、落款、可读正文、同版指纹、联合主办及原附件条件独立核；无法解析的页面必须待补证。
 - 采集端发送 `Batch.model_dump(mode="json")` 至 POST /batches。服务器验 HMAC-SHA256（不含 operator_seal 的排序、紧凑 UTF-8 JSON），校验冻结标准摘要并独立解析归档响应。密钥只证明受控生产者签发，并不能替代授权、检查源记录真伪或第二次实际访问。历史线索可通过 prior_job / origin_job / followup_job 引用现有 regional_selections 及其任务快照，不升级为完整取证。增量批次优先显示未核、变更、新见与上批消失记录，不作全量漏收证明。
 - GET /batches/{id} 读历史；/receipts 读目录与证据；另一用户名有 review:write 权限方可 POST /sign，绑定批次摘要；/events 追加凭证、异议及线索。签收后 GET /export?scope=formal 或 all，复用原 Excel 文本防护及下载校验。所有写操作要求原系统登录、权限及 CSRF，审计与核签同事务。
-- 迁移：启动时幂等新增 city_projects、city_batches、city_reviews、city_receipts、city_watermarks、city_cases、city_events；证据和事件只增不可替换，旧作业表结构不改。先备份再在副本演练。回退关闭两个开关并重启，必要时回到 R4.2；保留新表与审计，不删历史，不反写旧任务。
+- 迁移：启动时幂等新增 city_projects、city_batches、city_reviews、city_receipts、city_watermarks、city_observations、city_cases、city_events；证据和事件只增不可替换，旧作业表结构不改。先备份再在副本演练。回退关闭两个开关并重启，必要时回到 R4.2；保留新表与审计，不删历史，不反写旧任务。
 
 ## 尚未放行
 
 代码交付含取证编排、五栏目原始目录解码、原件对齐、独立签章与工作台。**未在生产接通网络 transport、站点许可、密钥、定时任务或全市机关名册**。采集侧必须实现上述受信任响应接口；R4.2 的历史选样没有完整目录证明，不能直接把历史任务变成合规的新双底表。新增基层栏目必须逐站核准；宿迁 351 个未映射行在相应范围排除前仍阻断缺件结论。大批量数据、真实响应适配、完整率、时效及下载容量须另验。未向主线合并、未切换生产配置。
 
 真实试点前先定两城栏目/主体/文种、外链要求、观察窗与取证时效；按站点许可在指定出口每城至少核一条市部门、区县政府、区县部门，逐件留原文、查询、分页、响应、附件和解读证据。任何实际漏收均须独立核准，抽样不能代替全域结论。
+
+## R1.1 独立复查后的防误报补丁
+
+- 截止时间、目录实际采样、回执完成、成文和公开不是一个时间。按事项记录市库底表、该版本原发证据和市库复核三段实际采样时间；每段须晚于该事项此前同段取证，倒序、重叠或同刻均拒绝核签。仅推迟回执或截止时间不能销号、重开或推进旧事项。签收时再检查一次，避免并发覆盖。部分批次不会自行销号。旧版已签批次只读，旧版未签批次需重取；旧版缺精确水位时保守以先前截止为界。
+- 原发项目页须有独立、可解析的公开时点。国内页面无偏移时按北京时间，有偏移时换算。页面题名、PubDate、可见公开字段、目录与登记时间冲突，只有发文日、首见早于公开、同版改动公开日期、撤下或时效待核，都不能判漏收或销号。允许同一政策不同页面有各自发布时间，市库时间不反填原发时间。存档宿政规发〔2026〕5号仍是一份文件两处页面，市库可见日期与元数据不同，单列待核实，不据此认定首次公开。
+- 原响应独立核对文号、成文、发布时间和时效字段；失败码、非整数总数/页码、同一地址重复计行、跨栏目相同整页响应不能证明覆盖。同一文件在独立有据的不同栏目出现并不等于复用整份响应。除实际取证外原始字段会列在完整底稿，正式表只列已核项。

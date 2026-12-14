@@ -42,6 +42,7 @@ def _raw_packet(p, city):
             doc=page["rows"][0]
             doc.update(id=listing[0].id, url=listing[0].url, detail_sha=None)
             doc["raw_html"]=(f'<meta name="ArticleTitle" content="{doc["title"]}">'
+                             f'<meta name="PubDate" content="{doc["published"]}">'
                              f'<div id="zoom">{doc["text"]}</div>')
             page.update(raw_directory=raw,response_sha=None,listing=None)
     return b

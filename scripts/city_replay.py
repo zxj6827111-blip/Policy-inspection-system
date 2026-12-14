@@ -163,8 +163,9 @@ def archival(file):
         def document(name, entries, role):
             html, url = read(name)
             listed = next(r for r in entries if r.url == url)
-            return dict(**listed.model_dump(), raw_html=html,role=role,http=200,category="行政规范性文件",
-                        version="archived",published="2026-11-29T00:00:00+08:00",
+            stamp = BeautifulSoup(html,"html.parser").select_one("meta[name=PubDate]")["content"]
+            return dict(**listed.model_dump(exclude={"raw_fields"}), raw_html=html,role=role,http=200,category="行政规范性文件",
+                        version="archived",published=stamp.replace(" ","T")+"+08:00",
                         source_record="归档文号及两站同题同正文比对，时点仅演练，不作新访问证明")
         a = document("zc-example.html",zc,"收录")
         b = document("sz-example.html",sz,"原发")
@@ -183,7 +184,8 @@ def archival(file):
         return dict(huaian=ua_archival(archive),aggregate=total,unresolved=sum("/unresolved/" in (r.url or "") for r in zc),
                     municipal_declared=declared,pages=pages,municipal_selected=len(sz),
                     number=report["rows"][0]["number"],documents=len(report["rows"]),
-                    publications=len(report["facts"]),formal=0,
+                    publications=len(report["facts"]),formal=0,status=report["rows"][0]["status"],
+                    date_evidence=[f["raw_dates"] for f in report["facts"]],
                     note="历史抽样同版；不证明完整覆盖、最新状态或独立复查")
 
 
