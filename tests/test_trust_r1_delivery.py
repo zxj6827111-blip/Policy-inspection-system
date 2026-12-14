@@ -291,7 +291,7 @@ def test_same_rule_distinct_attachments_api_and_workbook(db, monkeypatch):
     path = f"/api/attachments/{doc}/process"
     for link in links:
         args = {"url": link.url, "filename": link.url.rsplit("/", 1)[-1],
-                "job_id": job, "snapshot_id": sid, "expected_kind": "image"}
+                "job_id": job, "snapshot_id": sid, "expected_kind": "image", "fetch_error": "404"}
         result = client.post(path, json=args)
         assert result.status_code == 200
         payload = result.json()

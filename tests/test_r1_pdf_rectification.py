@@ -1,6 +1,7 @@
 """R1: real isolated SQLite, deliberately interleaved scans, no live services."""
 
 import base64
+import io
 import json
 from types import SimpleNamespace
 
@@ -43,10 +44,18 @@ def scan(db, slug="a", body=NUMBER, *, check=False, mode="full", kind=None):
     return {"document_id": doc_id, "job_id": job_id, "snapshot_id": sid}
 
 
+def _valid_png():
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), "white").save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def attach(db, scope, filename="a1.png", payload=None, attachment_id=None):
     return process_attachment(
         db, **scope, attachment_id=attachment_id, url=URL + filename,
         filename=filename, expected_kind="image", payload=payload,
+        fetch_error="HTTP 404" if payload is None else "",
     )
 
 
@@ -82,7 +91,7 @@ def test_interleaved_tasks_replay_and_distinct_attachments(db):
     assert db.get_job(a["job_id"])["finding_count"] == 3
     assert db.get_job(b["job_id"])["finding_count"] == 0
     assert db.get_job(a["job_id"])["formal_finding_count"] == 0
-    success = attach(db, a, payload=b"\x89PNG\r\n\x1a\n" + b"0" * 30)
+    success = attach(db, a, payload=_valid_png())
     assert success.attachment_id == first.attachment_id
     assert db.get_job(a["job_id"])["finding_count"] == 2
     assert rows(db, "SELECT id FROM rule_findings WHERE is_current=0") == [{"id": result[0]["id"]}]
@@ -127,7 +136,7 @@ def test_mismatched_and_deleted_scopes_are_atomic(db):
 def test_late_response_does_not_replace_newer_document_projection(db):
     a, b = scan(db), scan(db, body="新正文")
     assert a["document_id"] == b["document_id"]
-    success = attach(db, b, payload=b"\x89PNG\r\n\x1a\n" + b"0" * 30)
+    success = attach(db, b, payload=_valid_png())
     attach(db, a, attachment_id=success.attachment_id)
     pdf(db, a)
     assert rows(db, "SELECT status FROM attachment_records") == [{"status": "ok"}]
@@ -204,7 +213,7 @@ def test_post_attachment_proof_must_be_same_item_not_sibling(db):
     task = rechecking(db, a, "ATT-001", findings[0]["id"])
     sibling = rechecking(db, a, "ATT-001", findings[1]["id"])
     fresh = scan(db)
-    data = b"\x89PNG\r\n\x1a\n" + b"0" * 30
+    data = _valid_png()
     attach(db, fresh, "a2.png", data, second.attachment_id)
     assert get_task(db, task)["after_evidence_template"] is None
     attach(db, fresh, "a1.png", data, first.attachment_id)
@@ -419,7 +428,7 @@ def test_signed_specialist_filters_only_exact_original_and_reopens(db, invalidat
     ids = [r["id"] for r in rows(db, "SELECT id FROM rule_findings ORDER BY id")]
     task = rechecking(db, old, "ATT-001", ids[0])
     fresh = scan(db)
-    data = b"\x89PNG\r\n\x1a\n" + b"0" * 30
+    data = _valid_png()
     attach(db, fresh, payload=data, attachment_id=first.attachment_id)
     template = get_task(db, task)["after_evidence_template"]
 

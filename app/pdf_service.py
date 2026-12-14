@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__)
 @dataclass
 class M3ProcessingResult:
     document_id: int
-    pdf_status: str  # ok | corrupted | encrypted | blank | failed
+    pdf_status: str  # ok | corrupted | encrypted | blank | failed | review_required
     ocr_status: str  # ok | failed | skipped | not_needed
     page_count: int
     findings_generated: int = 0
@@ -150,9 +150,11 @@ def process_document_pdf(
     findings_to_emit: list[dict[str, Any]] = []
     rule_codes: list[str] = []
 
-    if integrity in ("corrupted", "encrypted", "blank", "not_pdf", "failed"):
+    if integrity == "zero_pages":
+        pdf_status = "blank"
+    if integrity in ("corrupted", "encrypted", "blank", "zero_pages", "not_pdf", "failed"):
         # Map to PDF-001/002/003
-        rule_map = {"corrupted": "PDF-001", "encrypted": "PDF-002", "blank": "PDF-003"}
+        rule_map = {"corrupted": "PDF-001", "encrypted": "PDF-002", "blank": "PDF-003", "zero_pages": "PDF-003"}
         if integrity in rule_map:
             rule_codes.append(rule_map[integrity])
             findings_to_emit.append({
@@ -184,28 +186,53 @@ def process_document_pdf(
     ocr_status = "not_needed"
     ocr_text = ""
     ocr_confidence = 0.0
-    if extraction.status == "blank" and run_ocr:
-        try:
-            from app.ocr import ocr_pdf
-            ocr_result = ocr_pdf(pdf_payload, max_pages=page_count)
-            if ocr_result.status == "ok":
-                ocr_status = "ok"
-                ocr_text = ocr_result.full_text
-                ocr_confidence = ocr_result.avg_confidence
-                full_text = full_text or ocr_text
-            else:
-                # OCR failed — per V3.0 §9.5 do NOT auto-flag as finding.
-                ocr_status = "failed"
-        except Exception as exc:
-            logger.warning("OCR failed for doc %s: %s", document_id, exc)
+    review_reason = ""
+    if extraction.status == "needs_ocr":
+        # OCR is evidence for a reviewer, not automatic authorisation to close
+        # findings. A failed page must not be concealed by a readable cover.
+        pdf_status = "review_required"
+        ocr_status = "skipped"
+        review_reason = "ocr_not_requested"
+        if run_ocr:
             ocr_status = "failed"
+            review_reason = "ocr_incomplete"
+            try:
+                from app.ocr import ocr_pdf
+                ocr_result = ocr_pdf(pdf_payload, max_pages=page_count)
+                available = {p.page_number: p for p in ocr_result.pages if p.text.strip()}
+                recovered = []
+                needed = [p for p in extraction.pages if p.requires_ocr]
+                for page in needed:
+                    match = available.get(page.page_number)
+                    if match is not None:
+                        page.text = match.text
+                        page.char_count = len(match.text)
+                        page.source_type = "ocr"
+                        page.confidence = max(0.0, min(1.0, match.confidence / 100))
+                        recovered.append(match)
+                if recovered:
+                    ocr_text = "\n".join(p.text for p in recovered)
+                    ocr_confidence = sum(p.confidence for p in recovered) / len(recovered)
+                    full_text = "\n".join(p.text for p in extraction.pages)
+                if needed and len(recovered) == len(needed) and ocr_result.status == "ok":
+                    ocr_status = "ok"
+                    review_reason = "ocr_text_requires_review"
+                elif ocr_result.error == "tesseract_not_installed":
+                    review_reason = ocr_result.error
+            except Exception as exc:
+                logger.warning("OCR failed for doc %s: %s", document_id, exc)
+    elif extraction.status == "ok" and full_text.strip():
+        pdf_status = "ok"
+    else:
+        pdf_status = "review_required"
+        review_reason = "text_unavailable"
 
     # 5. Three-way comparison → PDF-004~007 findings
     # Absence is not a pass: compare_three_way also marks absent fields as matches.
     passed: list[str] = []
     if extraction.status == "ok" and full_text.strip():
         passed.extend(("PDF-001", "PDF-002", "PDF-003"))
-    if run_compare:
+    if run_compare and passed:
         result = compare_three_way(
             document_id=document_id,
             page_title=page_title,
@@ -241,7 +268,7 @@ def process_document_pdf(
         findings_generated=created,
         job_id=job_id,
         snapshot_id=snapshot_id,
-        rule_codes=rule_codes,
+        rule_codes=rule_codes, error=review_reason,
     )
 
 
@@ -267,17 +294,16 @@ def _persist_pdf(
                 (pdf_hash, pdf_path, full_text, ocr_text, ocr_status, ocr_confidence,
                  extraction.page_count if extraction else 0,
                  json.dumps(extraction.metadata if extraction else {}, ensure_ascii=False),
-                 pdf_status, now, scope.document_id),
+                 "pending" if pdf_status == "review_required" else pdf_status, now, scope.document_id),
             )
             # No stale pages from a previous, longer (or now unreadable) PDF.
             conn.execute("DELETE FROM pdf_extractions WHERE document_id=?", (scope.document_id,))
             for page in extraction.pages if extraction else ():
-                source = "ocr" if not page.text.strip() and ocr_text else page.source_type
                 conn.execute(
                     """INSERT INTO pdf_extractions(document_id,page_number,text,bbox_json,
                        source_type,confidence,char_count,extracted_at) VALUES(?,?,?,?,?,?,?,?)""",
                     (scope.document_id, page.page_number, page.text,
-                     json.dumps(page.bbox_items, ensure_ascii=False), source,
+                     json.dumps(page.bbox_items, ensure_ascii=False), page.source_type,
                      page.confidence, page.char_count, now),
                 )
         return _emit_findings(conn, scope, findings, content_hash=pdf_hash,
@@ -390,9 +416,8 @@ def process_attachment(
     """Identify an attachment by its stable record and the scan's declared link."""
     if not url.strip():
         raise ValueError("缺少附件 URL")
-    content_hash = hashlib.sha256(payload).hexdigest() if payload else ""
+    content_hash = hashlib.sha256(payload).hexdigest() if payload is not None else ""
     with db.connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
         scope = _scope(conn, document_id, job_id, snapshot_id)
         if job_id is not None:
             links = json.loads(scope.raw).get("related_links")
@@ -407,17 +432,22 @@ def process_attachment(
                 if expected_kind and expected_kind != declared:
                     raise ValueError("附件类型与快照链接声明不匹配")
                 expected_kind = declared
-        result = classify_attachment(
-            url=url, filename=filename, expected_kind=expected_kind,
-            payload=payload, fetch_error=fetch_error,
-        )
+    # Parse outside the SQLite writer lock, then revalidate the exact captured evidence.
+    result = classify_attachment(
+        url=url, filename=filename, expected_kind=expected_kind, payload=payload, fetch_error=fetch_error,
+    )
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = _scope(conn, document_id, job_id, snapshot_id)
+        if (scope.raw, scope.captured_at) != (current.raw, current.captured_at):
+            raise ValueError("解析期间快照已变更，请重新提交")
         row = conn.execute(
             "SELECT id FROM attachment_records WHERE document_id=? AND url=?",
             (document_id, url),
         ).fetchone()
         if attachment_id is not None and (not row or row["id"] != attachment_id):
             raise ValueError("附件编号与文档或 URL 不匹配")
-        if not row or scope.is_latest:
+        if not row or current.is_latest:
             # Unlike REPLACE, an upsert preserves the attachment id across retries.
             conn.execute(
                 """INSERT INTO attachment_records(document_id,url,filename,expected_kind,
@@ -427,7 +457,8 @@ def process_attachment(
                    detected_kind=excluded.detected_kind,status=excluded.status,
                    content_hash=excluded.content_hash,size_bytes=excluded.size_bytes,
                    checked_at=excluded.checked_at,notes=excluded.notes""",
-                (document_id, url, filename, expected_kind, result.detected_kind, result.status,
+                (document_id, url, filename, expected_kind, result.detected_kind,
+                 "pending" if result.status == "review_required" else result.status,
                  content_hash, len(payload or b""), utc_now(), result.notes),
             )
         if not row:
@@ -442,7 +473,9 @@ def process_attachment(
         }])
         passed = ["ATT-001"] if result.status == "ok" else []
         if passed and (expected_kind or detect_kind_from_filename(filename)):
-            passed.extend(("ATT-002", "ATT-003"))
+            # A matching file type cannot prove that the named policy matches
+            # the file's subject. Do not retire ATT-003 or sign off its proof.
+            passed.append("ATT-002")
         _emit_findings(conn, scope, findings, content_hash=content_hash, status=result.status,
                        passed=passed, attachment_id=attachment_id, url=url)
     return AttachmentProcessingResult(
