@@ -139,7 +139,7 @@ class SuqianDetailPage:
             return SuqianFakeLocator(items=self.table_rows or [], count=1 if self.table_rows else 0)
         if selector == "#zoomcon, .article-content-body":
             return SuqianFakeLocator(self.zoomcon, count=1 if self.zoomcon else 0)
-        if selector == "#fujian a, span.fujian a":
+        if selector == "#fujian, span.fujian, .table_ysj table":
             return SuqianFakeLocator(items=self.fujian_items, count=1 if self.fujian_items else 0)
         if selector == "a":
             return SuqianFakeLocator(items=[])
@@ -395,17 +395,17 @@ class SzfwjDetailPage:
             for row in self.table_rows:
                 items.extend(row)
             return SzfwjFakeLocator(items=items, count=1 if items else 0)
-        if selector == "#zoomcon, .article-content .article":
+        if selector == "#zoomcon, .article-content .article .article-body":
             return SzfwjFakeLocator(self.zoomcon, count=1 if self.zoomcon else 0)
-        if selector in ("table a[href]", "#zoomcon a[href]"):
+        if selector in ("table.table_content, #fujian, span.fujian", "#zoomcon, .article-content .article .article-body, .textNew"):
             return SzfwjFakeLocator(items=self.link_items, count=1 if self.link_items else 0)
         if selector == "a":
             return SzfwjFakeLocator(items=[])
         return SzfwjFakeLocator("", count=0)
 
 
-def szfwj_table_row(label, value):
-    return [{"label": label, "value": value}]
+def szfwj_table_row(label, value, published=""):
+    return [{"label": label, "value": value, "published": published}]
 
 
 @pytest.mark.asyncio
@@ -419,7 +419,7 @@ async def test_szfwj_detail_extracts_own_header_fields():
             szfwj_table_row("索引号", "014320291/2026-00255"),
             szfwj_table_row("分类", "政府文件"),
             szfwj_table_row("发布机构", "宿迁市人民政府"),
-            szfwj_table_row("发文日期", "2026-07-06"),
+            szfwj_table_row("发文日期", "2026-07-06", published="2026-07-06"),
             szfwj_table_row("文号", "宿政复〔2026〕26号"),
             szfwj_table_row("文件下载", "宿政复〔2026〕26号.doc"),
         ],
@@ -453,9 +453,26 @@ async def test_szfwj_detail_missing_field_reports_meta():
         table_rows=[
             szfwj_table_row("索引号", "014320291/2026-00255"),
             szfwj_table_row("发布机构", "宿迁市人民政府"),
-            szfwj_table_row("发文日期", "2026-07-06"),
+            szfwj_table_row("发文日期", "2026-07-06", published="2026-07-06"),
         ],
     )
     detail = await collector._parse_szfwj_detail(page, "后备标题")
     assert detail.header_detected is True
     assert "文号" in detail.missing_fields
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("published", [False, True])
+async def test_szfwj_publication_date_requires_explicit_evidence(published):
+    collector = SuqianSzfwjCollector(None, None, SCAN_TARGETS["suqian_szfwj"])
+    rows = [
+        szfwj_table_row("索引号", "014320291/2026-00255"),
+        szfwj_table_row("发布机构", "宿迁市人民政府"),
+        szfwj_table_row("文号", "宿政复〔2026〕26号"),
+        szfwj_table_row("发文日期", "2026-01-01"),
+    ]
+    if published:
+        rows.append(szfwj_table_row("公开日期", "2026-07-06"))
+    page = SzfwjDetailPage(text="正文", zoomcon="各单位：\n宿迁市人民政府\n2026年7月1日", table_rows=rows)
+    inspection = await collector._parse_szfwj_detail(page, "后备标题")
+    assert inspection.record.published_date == (date(2026, 7, 6) if published else None)
+    assert inspection.record.authored_date == date(2026, 7, 1)

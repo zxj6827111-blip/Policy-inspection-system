@@ -26,6 +26,7 @@ class PdfPageResult:
     source_type: str = "text_layer"  # text_layer | ocr | mixed | empty
     confidence: float = 1.0
     bbox_items: list[dict[str, Any]] = field(default_factory=list)
+    requires_ocr: bool = False
 
 
 @dataclass
@@ -36,7 +37,7 @@ class PdfExtractionResult:
     page_count: int
     full_text: str
     metadata: dict[str, Any]
-    status: str = "ok"  # ok | corrupted | encrypted | blank | failed
+    status: str = "ok"  # ok | corrupted | encrypted | blank | zero_pages | needs_ocr | failed
     error: str = ""
 
 
@@ -49,15 +50,15 @@ def _reader_from_payload(payload: bytes | BinaryIO) -> Any:
     return PdfReader(payload)
 
 
-def detect_pdf_integrity(payload: bytes | BinaryIO) -> str:
-    """Return one of: ok | corrupted | encrypted | blank | not_pdf.
+def _has_page_content(page: Any) -> bool:
+    """A page with drawing instructions or annotations is not provably empty."""
+    return bool(page.get("/Contents") or page.get("/Annots"))
 
-    Heuristics:
-    - not_pdf: missing %PDF magic header
-    - corrupted: PdfReader raises PdfReadError
-    - encrypted: PdfReader.is_encrypted == True AND decrypt("") fails (no empty password)
-    - blank: 0 pages OR no extractable text on any page (after decryption if applicable)
-    - ok: at least one page with non-empty text layer
+
+def detect_pdf_integrity(payload: bytes | BinaryIO) -> str:
+    """Separate zero pages, structurally blank pages and unextracted visual content.
+
+    A text cover does not prove that the rest of a mixed document is readable.
     """
     if isinstance(payload, (bytes, bytearray)) and not payload[:5].startswith(b"%PDF"):
         return "not_pdf"
@@ -77,28 +78,18 @@ def detect_pdf_integrity(payload: bytes | BinaryIO) -> str:
                     return "encrypted"
             except Exception:
                 return "encrypted"
-        if len(reader.pages) == 0:
-            return "blank"
-        # Sample first 3 pages to detect "blank" status quickly.
+        if not len(reader.pages):
+            return "zero_pages"
         has_text = False
-        for page in reader.pages[:3]:
+        for page in reader.pages:
             try:
                 text = page.extract_text() or ""
             except Exception:
-                text = ""
+                return "needs_ocr"
             if text.strip():
                 has_text = True
-                break
-        if not has_text and len(reader.pages) > 0:
-            # Sample all pages before declaring blank — some PDFs have cover pages
-            for page in reader.pages:
-                try:
-                    text = page.extract_text() or ""
-                except Exception:
-                    text = ""
-                if text.strip():
-                    has_text = True
-                    break
+            elif _has_page_content(page):
+                return "needs_ocr"
         return "ok" if has_text else "blank"
     except Exception as exc:
         logger.debug("PDF integrity deeper check failed: %s", exc)
@@ -137,7 +128,7 @@ def extract_pdf_text(payload: bytes | BinaryIO) -> PdfExtractionResult:
             pages=[], page_count=0, full_text="", metadata={},
             status="failed", error="not_pdf",
         )
-    if integrity in ("corrupted", "encrypted"):
+    if integrity in ("corrupted", "encrypted", "zero_pages"):
         return PdfExtractionResult(
             pages=[], page_count=0, full_text="", metadata={},
             status=integrity, error=integrity,
@@ -194,6 +185,7 @@ def extract_pdf_text(payload: bytes | BinaryIO) -> PdfExtractionResult:
                 char_count=len(text),
                 source_type=source_type,
                 bbox_items=bbox_items,
+                requires_ocr=not text.strip() and _has_page_content(page),
             ))
             full_text_parts.append(text)
     finally:
@@ -205,7 +197,9 @@ def extract_pdf_text(payload: bytes | BinaryIO) -> PdfExtractionResult:
 
     full_text = "\n".join(full_text_parts)
     non_empty_pages = sum(1 for p in pages if p.char_count > 0)
-    if total_pages > 0 and non_empty_pages == 0:
+    if any(p.requires_ocr for p in pages):
+        status = "needs_ocr"
+    elif total_pages > 0 and non_empty_pages == 0:
         status = "blank"
     else:
         status = "ok"

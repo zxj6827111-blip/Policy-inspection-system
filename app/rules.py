@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from datetime import date, timedelta
 from typing import Any, Callable
 
+from app.config import SCAN_TARGETS
 from app.domain import Finding, PolicyRecord
 from app.extractors.document_roles import extract_document_roles
 from app.findings_model import (
@@ -11,6 +14,7 @@ from app.findings_model import (
     MACHINE_HINT,
     MACHINE_SUSPECTED,
 )
+from app import jiangsu_policy as js
 from app.knowledge.organizations import (
     OrgRecord,
     match_organization_by_name,
@@ -20,7 +24,7 @@ from app.rules_legacy_agency import legacy_agency_findings
 
 
 DOC_NUMBER_RE = re.compile(
-    r"([\u4e00-\u9fff]{1,12}(?:办|发|规|字|令)?)\s*[〔\[【(（]\s*(20\d{2}|19\d{2})\s*[〕\]】)）]\s*(\d{1,4})\s*号"
+    r"([\u4e00-\u9fff]{1,12}(?:办|发|规|字|令)?)\s*[〔﹝\[【(（]\s*(20\d{2}|19\d{2})\s*[〕﹞\]】)）]\s*(\d{1,4})\s*号"
 )
 DATE_RE = re.compile(r"((?:19|20)\d{2})\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{1,2})\s*日?")
 
@@ -39,6 +43,8 @@ RULE_VERSIONS = {
     "ORG-003": "1.0.0",
     "ORG-004": "1.0.0",
     "ORG-005": "1.0.0",
+    **dict.fromkeys(js.LABELS, "1.0.0"),
+    **dict.fromkeys(("JS-DATE-003", "JS-LIFE-001", "JS-LIFE-002"), "2.0.0"),
 }
 
 
@@ -47,7 +53,7 @@ def _clean_prefix(value: str) -> str:
 
 
 def normalize_document_number(value: str) -> str:
-    value = value.strip().replace("【", "〔").replace("】", "〕")
+    value = value.strip().replace("﹝", "〔").replace("﹞", "〕").replace("【", "〔").replace("】", "〕")
     value = value.replace("[", "〔").replace("]", "〕").replace("（", "〔").replace("）", "〕")
     value = re.sub(r"\s+", "", value)
     match = DOC_NUMBER_RE.search(value)
@@ -65,6 +71,33 @@ def extract_document_numbers(text: str) -> list[str]:
     return found
 
 
+# 排除正文引用时须保留未归一化的前后文。“根据苏政发〔…〕”中的“根据”
+# 也会被代字正则吃掉；先清洗前缀再识别，将误当独立发文字号。
+_REFERENCE_PREFIX = re.compile(
+    r"^(?:请|曾|历史|过去|原来|原先|参考|参照|执行|沿用|适用|废止|失效|本件引用|关联文件|抄送|原依据|原文件|依据文件"
+    r"|另见|参见|详见|见|根据|按照|依据|依照|遵照|转发|现转发|贯彻|落实|引用|收悉|关于转发|附件|原文|所引)"
+)
+_REFERENCE_LEAD = re.compile(
+    r"(?:根据|依据|按照|遵照|依照|贯彻|落实|转发|引用|参见|详见|附件|收悉|文件精神)[:：（(，,]*$"
+    r"|^(?:根据|依据|按照|遵照|依照|参见|详见|引用|转发|现转发)[^。；]*[》）][:：（(，,]*$"
+)
+_REFERENCE_TAIL = re.compile(r"^(?:的?(?:有关|相关)?(?:要求|规定|精神|通知|批复)|已收悉|收悉|执行|实施|号文)")
+
+
+def _reference_line(lines: list[str], index: int, candidate: str, labeled: bool) -> bool:
+    compact = re.sub(r"\s+", "", candidate)
+    if _REFERENCE_PREFIX.match(compact) or compact.startswith(("（", "(")):
+        return True
+    previous = re.sub(r"\s+", "", lines[index - 1]) if index else ""
+    if re.search(r"(?:参照|参考|附件|抄送|原文|来函|引用|根据|依据)[:：。.、]?$", previous):
+        return True
+    if not labeled and _REFERENCE_LEAD.search(previous):
+        return True
+    if not labeled and index + 1 < len(lines):
+        return bool(_REFERENCE_TAIL.match(lines[index + 1]))
+    return False
+
+
 def extract_declared_document_numbers(
     text: str,
     *,
@@ -73,12 +106,8 @@ def extract_declared_document_numbers(
 ) -> list[str]:
     """提取正文开头声明的本文文号，排除表格、附件和正文引用文号。"""
     found: list[str] = []
-    nonempty = 0
-    for raw_line in (text or "").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        nonempty += 1
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    for nonempty, line in enumerate(lines, 1):
         if nonempty > max_nonempty_lines:
             break
 
@@ -86,6 +115,8 @@ def extract_declared_document_numbers(
         if not label and nonempty > max_standalone_lines:
             continue
         candidate = line[label.end():] if label else line
+        if _reference_line(lines, nonempty - 1, candidate, label is not None):
+            continue
         matches = list(DOC_NUMBER_RE.finditer(candidate))
         if len(matches) != 1:
             continue
@@ -446,6 +477,38 @@ def evaluate_organization_rules(
     return findings
 
 
+class EvaluatedFindings(list[Finding]):
+    """List-compatible engine result. Absence alone is never a pass."""
+
+    def __init__(self, record: PolicyRecord) -> None:
+        super().__init__()
+        payload = json.dumps(record.snapshot_payload(), ensure_ascii=False, sort_keys=True, default=str)
+        self.input_hash = hashlib.sha256(payload.encode()).hexdigest()
+        local = js.regional(record)
+        self.outcomes = dict.fromkeys((code for code in RULE_VERSIONS if local or not code.startswith("JS-")), "not_run")
+        self.regional_checks: list[dict] = []
+
+
+def _metadata_complete(record: PolicyRecord) -> bool:
+    # 必须与采集入口的结构化模板、真实取值同时相符，不能只凭没有生成缺失项就销号。
+    if not record.header_detected or record.missing_metadata_fields:
+        return False
+    common = bool(record.issuing_agency.strip() and record.page_document_number.strip() and record.published_date)
+    if not common:
+        return False
+    if record.district == "宿迁市":
+        if record.source_site == SCAN_TARGETS["suqian_zcwj"].label:
+            return bool(record.authored_date)
+        if record.source_site == SCAN_TARGETS["suqian_szfwj"].label:
+            return bool(record.source_id.strip())
+    if record.district == "淮安市" and record.source_site in {
+        target.label for target in SCAN_TARGETS.values() if target.collector_type == "huaian"
+    }:
+        return bool(record.source_id.strip())
+    return bool(record.source_id.strip() and record.authored_date and record.topic_category.strip()
+                and record.disclosure_attribute.strip())
+
+
 def evaluate_record(
     record: PolicyRecord,
     agency_rows: list[dict],
@@ -453,10 +516,41 @@ def evaluate_record(
     knowledge: list[OrgRecord] | None = None,
     *,
     include_legacy_agency: bool = True,
+    as_of: date | None = None,
 ) -> list[Finding]:
-    findings: list[Finding] = []
-    if record.header_detected and record.missing_metadata_fields:
-        missing = "、".join(record.missing_metadata_fields)
+    findings = EvaluatedFindings(record)
+    outcomes = findings.outcomes
+    local = js.regional(record)
+    if local and (not record.header_detected or js.secondary_role(record.title)):
+        return findings
+    body_pending = local and js.body_kind(record) != "正文可读"
+    audit = js.run_checks(record, as_of=as_of) if local else js.Audit()
+    findings.regional_checks = audit.rows
+    outcomes.update(audit.outcomes)
+    for code, outcome in audit.outcomes.items():
+        if outcome != "hit":
+            continue
+        # Distinct source controls are retained individually, not as several tasks for one issue.
+        rows = [v for v in audit.rows if v["rule_code"] == code and v["status"] == "待核"]
+        findings.append(_finding(
+            code, "地方核查线索", "medium", MACHINE_SUSPECTED,
+            f"{js.LABELS[code]}：{rows[0]['advice']}", page_value=record.page_document_number,
+            body_value="；".join(v["evidence"] for v in rows),
+            evidence="；".join(v["evidence"] + " " + (v["reference_url"] or record.url) for v in rows),
+            evidence_fields=[{"field_name": "本页", "raw_value": record.title, "source_url": record.url}]
+                + [{"field_name": v["label"], "raw_value": v["evidence"], "source_type": "mixed",
+                    "source_url": v["reference_url"] or record.url} for v in rows],
+        ))
+    outcomes["META-001"] = "not_applicable" if not record.header_detected else "insufficient"
+    # Only complete, actually populated fields can close a previous missing-header finding.
+    crossposted_order = bool(audit.order and record.issuing_agency != record.district + "人民政府")
+    if not body_pending and not crossposted_order and _metadata_complete(record):
+        outcomes["META-001"] = "pass"
+    outcomes["DOC-001"] = outcomes["DOC-002"] = outcomes["DOC-003"] = "insufficient"
+    outcomes["DATE-001"] = outcomes["DATE-002"] = "insufficient"
+    missing_fields = [f for f in record.missing_metadata_fields if not ((audit.order or body_pending) and f == "文号")]
+    if record.header_detected and missing_fields and not crossposted_order:
+        missing = "、".join(missing_fields)
         findings.append(
             _finding(
                 "META-001",
@@ -475,7 +569,7 @@ def evaluate_record(
             )
         )
 
-    page_number = normalize_document_number(record.page_document_number)
+    page_number = js.own_number(record.page_document_number) if local else normalize_document_number(record.page_document_number)
     # 正文中的一般文号多为“依据/收悉”的被引用文件。只有正文开头独立声明的
     # 文号才可与页面文号做严格一致性判断；无正文时保留显式传入值的兼容路径。
     body_numbers = (
@@ -484,8 +578,17 @@ def evaluate_record(
         else record.body_document_numbers
     )
 
-    if page_number and body_numbers:
+    if local and body_numbers and (not all(js.own_number(n) for n in body_numbers) or
+                                   re.search(r"^(?:附件|转发|抄送|依据|根据|参照)[：:]?$", record.body_text.splitlines()[0].strip())):
+        body_numbers = []
+    if page_number and body_numbers and not body_pending and not crossposted_order:
         normalized_body = [normalize_document_number(number) for number in body_numbers]
+        if (
+            record.body_text.strip() and len(normalized_body) == 1
+            and DOC_NUMBER_RE.fullmatch(page_number) and page_number == normalized_body[0]
+            and not any("文号" in field or "字号" in field for field in record.missing_metadata_fields)
+        ):
+            outcomes["DOC-001"] = outcomes["DOC-003"] = "pass"
         if len(normalized_body) > 1 and page_number not in normalized_body:
             findings.append(
                 _finding(
@@ -518,8 +621,16 @@ def evaluate_record(
             )
 
     authored = record.authored_date
-    if authored and page_number:
+    if body_pending and record.source_site != SCAN_TARGETS["suqian_zcwj"].label:
+        authored = None  # on these sites the date was inferred from HTML
+    if authored and page_number and not audit.date_conflict and not crossposted_order:
         match = DOC_NUMBER_RE.search(page_number)
+        if (
+            match and match.group(0) == page_number and int(match.group(2)) == authored.year
+            and not any("文号" in field or "字号" in field or "成文" in field
+                        for field in record.missing_metadata_fields)
+        ):
+            outcomes["DOC-002"] = "pass"
         if match and int(match.group(2)) != authored.year:
             findings.append(
                 _finding(
@@ -536,7 +647,7 @@ def evaluate_record(
                 )
             )
 
-    if authored and record.published_date:
+    if authored and record.published_date and not crossposted_order:
         if record.published_date < authored:
             findings.append(
                 _finding(
@@ -544,16 +655,32 @@ def evaluate_record(
                     "日期问题",
                     "high",
                     MACHINE_CONFIRMED_BY_RULE,
-                    "发布日期早于成文日期",
+                    "页面公开日期早于所列发文日期，需核对两字段及正文落款" if audit.date_conflict else "发布日期早于成文日期",
                     page_value=str(record.published_date),
                     body_value=str(authored),
-                    evidence=f"成文日期 {authored}；发布日期 {record.published_date}",
+                    evidence=(f"成文日期 {authored}；发布日期 {record.published_date}" +
+                              ("；" + next(row["evidence"] for row in audit.rows
+                                           if row["rule_code"] == "JS-DATE-003") if audit.date_conflict else "")),
                     confidence=0.95,
                     allow_customer_output=True,
                 )
             )
-        else:
-            days = calendar.count_between(authored, record.published_date)
+        elif not audit.date_conflict:
+            dates_valid = not any("日期" in field or "时间" in field for field in record.missing_metadata_fields)
+            if dates_valid:
+                outcomes["DATE-002"] = "pass"
+            try:
+                days = calendar.count_between(authored, record.published_date)
+            except (NotImplementedError, ValueError, OverflowError):
+                if not local:
+                    raise
+                days = -1  # Calendar years outside the provider's range are not attested.
+            if local and not calendar.provider and (record.published_date - authored).days > 20:
+                days = -1
+            if dates_valid and 0 <= days <= 20 and (
+                calendar.provider or (record.published_date - authored).days <= 20
+            ):
+                outcomes["DATE-001"] = "pass"
             if days > 20:
                 findings.append(
                     _finding(
@@ -570,8 +697,12 @@ def evaluate_record(
                     )
                 )
 
-    # New organization rules (knowledge-based)
-    if knowledge:
+    # Do not send title-only pages to organisation/body checks or close earlier findings.
+    if body_pending:
+        for code, outcome in outcomes.items():
+            if outcome == "pass":
+                outcomes[code] = "insufficient"
+    elif knowledge:
         findings.extend(evaluate_organization_rules(record, knowledge))
     elif include_legacy_agency:
         # Fall back to legacy agency_rows path for unit tests without knowledge
@@ -587,4 +718,19 @@ def evaluate_record(
     elif include_legacy_agency and knowledge is None and agency_rows:
         pass
 
+    for finding in findings:
+        outcomes[finding.rule_code] = "hit"
+    if local:
+        labels = {"META-001": "表头", "DOC-001": "正文声明与网页文号", "DOC-002": "文号年份与成文年",
+                  "DATE-001": "公开间隔", "DATE-002": "公开与成文顺序"}
+        status = {"pass": "一致或范围内", "hit": "命中"}
+        checks = [f"{label}：{status.get(outcomes[code], '未判定')}" for code, label in labels.items()]
+        if body_pending:
+            checks.append("正文缺证，未据此销号")
+        findings.regional_checks.insert(0, dict(
+            rule_code="JS-COVERAGE", label="基础字段核查", status="分项记录",
+            evidence="；".join(checks) + f"。文号：{record.page_document_number or '未取得'}；"
+                     f"成文：{authored or '未取得'}；公开：{record.published_date or '未取得'}。",
+            reference_url="", advice="未判定不作通过；核实原件，规则命中及人工状态以问题明细为准。",
+        ))
     return findings

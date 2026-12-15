@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from app.db import Database
+from app.db import Database, utc_now
 
 
 # ---------- DB / App fixtures ----------
@@ -531,6 +531,25 @@ class TestInterpretation:
 
 # ---------- Rectification tests ----------
 
+def _new_issuer_proof(db, doc_id, task_id):
+    """Use a real, newly captured record, not a screenshot placeholder."""
+    from app.domain import PolicyRecord
+    from app.repository import Repository
+    from app.rectification import get_task
+
+    job_id = db.create_job(["普陀区"], "full", {})
+    issuer = "上海市普陀区人民政府办公室"
+    linked = Repository(db).save_record(job_id, PolicyRecord(
+        district="普陀区", url="https://example.test/m5-doc", title="测试政策文件",
+        issuing_agency=issuer, body_text=issuer, source_site="putuo",
+    ), [])
+    assert linked == doc_id
+    db.update_job(job_id, status="completed", coverage_status="complete",
+                  completion_kind="full", finished_at=utc_now())
+    template = get_task(db, task_id)["after_evidence_template"]
+    return [{**template, "excerpt": issuer}]
+
+
 class TestRectification:
     """V3.0 §11.4 + §11.5: 整改闭环 / 状态可追溯 / 整改前后证据完整 / 销号后复发可识别."""
 
@@ -588,7 +607,7 @@ class TestRectification:
         transition_status(db, task_id, "rechecking", actor="reviewer", reason="开始复查")
         transition_status(
             db, task_id, "passed", actor="reviewer", reason="复查通过",
-            after_evidence=[{"type": "screenshot", "url": "https://example.test/after.png"}],
+            after_evidence=_new_issuer_proof(db, doc_id, task_id),
         )
         transition_status(db, task_id, "signoff", actor="admin", reason="销号")
         task = get_task(db, task_id)
@@ -667,8 +686,8 @@ class TestRectification:
         )
         transition_status(db, task_id, "rechecking", actor="reviewer",
                           after_evidence=[{"type": "screenshot"}])
-        transition_status(db, task_id, "passed", actor="reviewer",
-                          after_evidence=[{"type": "screenshot"}])
+        transition_status(db, task_id, "passed", actor="reviewer", reason="核对整改后发文机构",
+                          after_evidence=_new_issuer_proof(db, doc_id, task_id))
         transition_status(db, task_id, "signoff", actor="admin", reason="销号")
 
         # Recurrence: reopen from signoff.

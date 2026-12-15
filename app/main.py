@@ -3,10 +3,12 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
@@ -31,17 +33,24 @@ from app.config import (
     targets_for_site,
 )
 from app.db import Database, utc_now
-from app.exporter import export_job
+from app.exporter import download_bytes
+from app import regional_coverage as coverage
+from app.regional_targets import regional_checks, regional_targets
+from app.task_snapshot import (
+    REVIEW_COUNT_HELP, attach_review_counts, finding_rows, regional_link_reviews, regional_policy_checks,
+)
 from app.putuo_body import clean_putuo_body_text
 from app.findings_model import (
-    LATEST_PER_DOCUMENT_RULE,
+    EFFECTIVE_FINDING_SQL,
+    finding_key_sql,
     OPEN_PROBLEM_RULE,
     decision_to_human,
     enrich_finding_row,
-    is_customer_formal_problem,
     legacy_review_status,
 )
 from app.jobs import JobManager
+from app.city_recon.api import router as city_router
+from app.city_recon.service import enabled as city_enabled
 
 
 db = Database()
@@ -77,6 +86,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="政府政策文件扫描检查系统", version="0.2.0-phase1", lifespan=lifespan)
+app.include_router(city_router)
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "app" / "static")), name="static")
 
 # M6: 请求上下文中间件（request_id + 请求日志）
@@ -523,15 +533,36 @@ async def get_job(job_id: int, _user: CurrentUser = Depends(require_login)):
     # Ensure count fields present even on pre-closeout rows
     from app.finding_counts import compute_counts_from_rows, COUNT_FIELD_HELP
     with db.connect() as conn:
+        conn.execute("BEGIN")
         rows = conn.execute(
-            "SELECT * FROM rule_findings WHERE job_id=? AND COALESCE(is_current,1)=1",
+            f"SELECT f.* FROM rule_findings f WHERE f.job_id=? AND {EFFECTIVE_FINDING_SQL}",
             (job_id,),
         ).fetchall()
-    live = compute_counts_from_rows([dict(r) for r in rows])
-    payload = dict(job)
-    for key, value in live.items():
-        payload[key] = value
-    payload["count_definitions"] = COUNT_FIELD_HELP
+        payload = dict(job)
+        payload["detail_review_count"] = conn.execute(
+            """SELECT COUNT(*) FROM scan_item_results WHERE job_id=?
+               AND NOT (page_number=0 AND item_index<0)
+               AND detail_status IN ('detail_review','exception')""", (job_id,),
+        ).fetchone()[0]
+        payload["link_review_count"] = len(regional_link_reviews(conn, job_id))
+        payload["list_coverage_status"] = payload["coverage_status"]
+        payload["detail_coverage_status"] = (
+            "review_required" if payload["detail_review_count"] or payload["link_review_count"]
+            else payload["coverage_status"]
+        )
+        if job["status"] not in {"pending", "running", "cooling"} and conn.execute(
+            """SELECT 1 FROM regional_selections WHERE job_id=? UNION ALL SELECT 1 FROM scan_item_results
+               WHERE job_id=? AND (target_key GLOB 'huaian_*' OR target_key GLOB 'suqian_*') LIMIT 1""",
+            (job_id, job_id),
+        ).fetchone():
+            outline = coverage.summaries(coverage.selections(conn, job_id), regional_policy_checks(conn, job_id),
+                                         regional_targets(conn, job_id))
+            payload["scope_details"] = list(outline.values())
+            if not outline or any(row["pending"] for row in outline.values()):
+                payload["detail_coverage_status"] = "review_required"
+        payload.update(compute_counts_from_rows([dict(r) for r in rows]))
+        attach_review_counts(conn, [payload])
+    payload["count_definitions"] = {**COUNT_FIELD_HELP, **REVIEW_COUNT_HELP}
     # Compatibility: never present finding_count alone as 客户问题数
     payload["finding_count_meaning"] = COUNT_FIELD_HELP["finding_count"]
     payload["formal_finding_count_meaning"] = COUNT_FIELD_HELP["formal_finding_count"]
@@ -544,11 +575,19 @@ async def job_counts(job_id: int, _user: CurrentUser = Depends(require_login)):
         raise HTTPException(404, "任务不存在")
     from app.finding_counts import compute_counts_from_rows, attach_count_help
     with db.connect() as conn:
+        conn.execute("BEGIN")
         rows = conn.execute(
-            "SELECT * FROM rule_findings WHERE job_id=? AND COALESCE(is_current,1)=1",
+            f"SELECT f.* FROM rule_findings f WHERE f.job_id=? AND {EFFECTIVE_FINDING_SQL}",
             (job_id,),
         ).fetchall()
-    return attach_count_help(compute_counts_from_rows([dict(r) for r in rows]))
+        counts = compute_counts_from_rows([dict(r) for r in rows])
+        job = {"id": job_id}
+        attach_review_counts(conn, [job])
+        job.pop("id")
+        counts.update(job)
+    response = attach_count_help(counts)
+    response["definitions"] = {**response["definitions"], **REVIEW_COUNT_HELP}
+    return response
 
 
 
@@ -596,7 +635,8 @@ async def item_stats(job_id: int, _user: CurrentUser = Depends(require_login)):
         raise HTTPException(404, "任务不存在")
     with db.connect() as conn:
         rows = conn.execute(
-            "SELECT detail_status,COUNT(*) AS count FROM scan_item_results WHERE job_id=? GROUP BY detail_status",
+            """SELECT detail_status,COUNT(*) AS count FROM scan_item_results WHERE job_id=?
+               AND NOT (page_number=0 AND item_index<0) GROUP BY detail_status""",
             (job_id,),
         ).fetchall()
     counts = {row["detail_status"]: int(row["count"]) for row in rows}
@@ -609,6 +649,7 @@ async def item_stats(job_id: int, _user: CurrentUser = Depends(require_login)):
         "baseline_reused": counts.get("reused_baseline_detail", 0) + counts.get("reused_baseline_no_header", 0),
         "current_url_reused": counts.get("reused_current_detail", 0) + counts.get("reused_current_no_header", 0),
         "exception": counts.get("exception", 0),
+        "detail_review": counts.get("detail_review", 0),
         "by_status": counts,
     }
 
@@ -696,13 +737,14 @@ async def delete_job(
 async def download_export(
     job_id: int,
     request: Request,
+    scope: Literal["all", "formal"] = "all",
     user: CurrentUser = Depends(require_login),
     auth: AuthService = Depends(get_auth_service),
 ):
     if not user.has_capability("export:read") and not user.has_role("admin"):
         raise HTTPException(403, "权限不足")
     try:
-        output = await run_in_threadpool(export_job, db, job_id)
+        filename, content = await run_in_threadpool(download_bytes, db, job_id, formal_only=scope == "formal")
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
     ip, ua = _client_meta(request)
@@ -711,28 +753,46 @@ async def download_export(
         action="jobs.export",
         resource_type="job",
         resource_id=str(job_id),
-        detail={"file": output.name},
+        detail={"file": filename, "scope": scope},
         ip=ip,
         user_agent=ua,
     )
-    return FileResponse(
-        output, filename=output.name, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    return Response(
+        content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+                 "Cache-Control": "private, no-store"},
     )
 
 
-def _finding_query_rows(conn, job_id: int, extra_clause: str = "", params: list | None = None):
-    params = params or [job_id]
-    rows = conn.execute(
-        f"""SELECT f.*,d.title,d.url,d.district,COALESCE(r.note,'') review_note,
-        COALESCE((
-            SELECT fr.comment FROM finding_reviews fr WHERE fr.finding_id=f.id ORDER BY fr.id DESC LIMIT 1
-        ), COALESCE(r.note, '')) AS latest_review_comment
-        FROM rule_findings f JOIN policy_documents d ON d.id=f.document_id
-        LEFT JOIN review_decisions r ON r.finding_id=f.id
-        WHERE f.job_id=? {extra_clause} ORDER BY f.id DESC""",
-        params,
-    ).fetchall()
-    return [enrich_finding_row(dict(row)) for row in rows]
+@app.get("/api/jobs/{job_id}/policy-checks")
+def policy_checks(
+    job_id: int,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    _user: CurrentUser = Depends(require_login),
+):
+    """按任务快照查看核查底稿，非问题数量，不从全局最新政策表补数据。"""
+    with db.connect() as conn:
+        conn.execute("BEGIN")
+        if not conn.execute("SELECT 1 FROM scan_jobs WHERE id=? AND deleted_at IS NULL", (job_id,)).fetchone():
+            raise HTTPException(404, "任务不存在")
+        fields, links = regional_policy_checks(conn, job_id), regional_targets(conn, job_id)
+        selected = coverage.selections(conn, job_id)
+        outline = coverage.summaries(selected, fields, links)
+        rows = fields + links + regional_checks(conn, job_id)
+        for s in selected:
+            if not coverage.status(s).startswith("已归档"):
+                rows.append(dict(rule_code="JS-SELECTION", source_site=s["source_label"], title=s["title"],
+                                 status=coverage.status(s), label="选样未归档", evidence=s["reason"] or "未完成",
+                                 url="" if "/zcwjk/unresolved/" in s["url"] else s["url"],
+                                 snapshot_sha256=s["snapshot_hash"], advice="核对中断进度或另建批次。"))
+        offset = (page - 1) * page_size
+        return {
+            "job_id": job_id, "page": page, "page_size": page_size, "total": len(rows),
+            "items": rows[offset:offset + page_size],
+            "scope_details": list(outline.values()),
+            "link_review_count": len(regional_link_reviews(conn, job_id)),
+        }
 
 
 @app.get("/api/jobs/{job_id}/findings")
@@ -740,14 +800,8 @@ async def list_findings(job_id: int, _user: CurrentUser = Depends(require_login)
     if not db.get_job(job_id):
         raise HTTPException(404, "任务不存在")
     with db.connect() as conn:
-        rows = conn.execute(
-            """SELECT f.*,d.title,d.url,d.district,COALESCE(r.note,'') review_note
-            FROM rule_findings f JOIN policy_documents d ON d.id=f.document_id
-            LEFT JOIN review_decisions r ON r.finding_id=f.id
-            WHERE f.job_id=? AND COALESCE(f.is_current,1)=1 ORDER BY f.id DESC LIMIT 500""",
-            (job_id,),
-        ).fetchall()
-        return [enrich_finding_row(dict(row)) for row in rows]
+        conn.execute("BEGIN")
+        return finding_rows(conn, f"f.job_id=? AND {EFFECTIVE_FINDING_SQL}", (job_id,), limit=500)
 
 
 @app.get("/api/jobs/{job_id}/finding-summary")
@@ -757,7 +811,7 @@ async def finding_summary(job_id: int, _user: CurrentUser = Depends(require_logi
             "SELECT id FROM scan_jobs WHERE id=? AND deleted_at IS NULL", (job_id,)
         ).fetchone():
             raise HTTPException(404, "任务不存在")
-        rows = conn.execute("SELECT * FROM rule_findings WHERE job_id=? AND COALESCE(is_current,1)=1", (job_id,)).fetchall()
+        rows = conn.execute(f"SELECT f.* FROM rule_findings f WHERE f.job_id=? AND {EFFECTIVE_FINDING_SQL}", (job_id,)).fetchall()
     buckets = {
         "confirmed_problem": 0,
         "suspected": 0,
@@ -843,54 +897,53 @@ def _review_queue_payload(
     if review_status not in allowed:
         raise HTTPException(400, "无效的复核状态筛选条件")
     with db.connect() as conn:
+        conn.execute("BEGIN")
         if job_id is not None and not conn.execute(
             "SELECT id FROM scan_jobs WHERE id=? AND deleted_at IS NULL", (job_id,)
         ).fetchone():
             raise HTTPException(404, "任务不存在")
-        where_sql = "WHERE COALESCE(f.is_current,1)=1 AND j.deleted_at IS NULL"
-        params: tuple = ()
-        if job_id is not None:
-            where_sql += " AND f.job_id=?"
-            params = (job_id,)
+        # Count/filter with small projections. Only read full evidence snapshots
+        # for the requested page, under the same SQLite read transaction.
+        condition = OPEN_PROBLEM_RULE if job_id is None else f"f.job_id=? AND {EFFECTIVE_FINDING_SQL}"
+        states = conn.execute(
+            f"""SELECT f.id,f.rule_code,f.machine_status,f.human_status,f.review_status,
+                       f.allow_customer_output
+                FROM rule_findings f WHERE {condition} ORDER BY f.id DESC""",
+            () if job_id is None else (job_id,),
+        )
+        items = [enrich_finding_row(dict(row)) for row in states]
+        counts = {"pending": 0, "confirmed": 0, "dismissed": 0}
+        bucket_counts = {
+            "confirmed_problem": 0,
+            "suspected": 0,
+            "insufficient_data": 0,
+            "collection_error": 0,
+            "auto_excluded": 0,
+            "human_excluded": 0,
+            "customer_formal": 0,
+        }
+        for item in items:
+            counts[item["review_status"]] = counts.get(item["review_status"], 0) + 1
+            bucket_counts[item["ui_bucket"]] = bucket_counts.get(item["ui_bucket"], 0) + 1
+            if item["is_customer_formal"]:
+                bucket_counts["customer_formal"] += 1
+
+        if review_status in {"pending", "confirmed", "dismissed"}:
+            filtered = [item for item in items if item["review_status"] == review_status]
+        elif review_status == "customer_formal":
+            filtered = [item for item in items if item["is_customer_formal"]]
+        elif review_status == "all":
+            filtered = items
         else:
-            where_sql += f" AND {OPEN_PROBLEM_RULE}"
-        all_rows = conn.execute(
-            f"""SELECT f.*,d.title,d.url,d.district,COALESCE(r.note,'') review_note
-            FROM rule_findings f JOIN policy_documents d ON d.id=f.document_id
-            JOIN scan_jobs j ON j.id=f.job_id
-            LEFT JOIN review_decisions r ON r.finding_id=f.id
-            {where_sql} ORDER BY f.id DESC""",
-            params,
-        ).fetchall()
-    items = [enrich_finding_row(dict(row)) for row in all_rows]
-    counts = {"pending": 0, "confirmed": 0, "dismissed": 0}
-    bucket_counts = {
-        "confirmed_problem": 0,
-        "suspected": 0,
-        "insufficient_data": 0,
-        "collection_error": 0,
-        "auto_excluded": 0,
-        "human_excluded": 0,
-        "customer_formal": 0,
-    }
-    for item in items:
-        counts[item["review_status"]] = counts.get(item["review_status"], 0) + 1
-        bucket_counts[item["ui_bucket"]] = bucket_counts.get(item["ui_bucket"], 0) + 1
-        if item["is_customer_formal"]:
-            bucket_counts["customer_formal"] += 1
+            filtered = [item for item in items if item["ui_bucket"] == review_status]
 
-    if review_status in {"pending", "confirmed", "dismissed"}:
-        filtered = [item for item in items if item["review_status"] == review_status]
-    elif review_status == "customer_formal":
-        filtered = [item for item in items if item["is_customer_formal"]]
-    elif review_status == "all":
-        filtered = items
-    else:
-        filtered = [item for item in items if item["ui_bucket"] == review_status]
-
-    total = len(filtered)
-    start = (page - 1) * page_size
-    page_items = filtered[start : start + page_size]
+        total = len(filtered)
+        start = (page - 1) * page_size
+        ids = tuple(item["id"] for item in filtered[start : start + page_size])
+        page_items = []
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            page_items = finding_rows(conn, f"f.id IN ({placeholders})", ids)
     return {
         "items": page_items,
         "counts": counts,
@@ -927,19 +980,28 @@ async def review_queue(
 @app.get("/api/findings/{finding_id}/evidence")
 async def finding_evidence(finding_id: int, _user: CurrentUser = Depends(require_login)):
     with db.connect() as conn:
-        row = conn.execute(
-            """SELECT f.*,d.title,d.url,d.district,d.issuing_agency,d.page_document_number,
-            d.published_date,d.authored_date,d.body_text
-            FROM rule_findings f JOIN policy_documents d ON d.id=f.document_id WHERE f.id=?""",
-            (finding_id,),
-        ).fetchone()
-        if not row:
+        conn.execute("BEGIN")
+        rows = finding_rows(conn, "f.id=?", (finding_id,), body=True)
+        if not rows:
             raise HTTPException(404, "问题记录不存在")
+        payload = rows[0]
         evidence_rows = conn.execute(
             "SELECT * FROM finding_evidence WHERE finding_id=? ORDER BY id",
             (finding_id,),
         ).fetchall()
-    payload = enrich_finding_row(dict(row))
+        # Different attachments can hit the same rule; never combine their reviews.
+        stable_key = payload.get("stable_key") or f"{payload['document_id']}:{payload['rule_code']}"
+        history = conn.execute(
+            f"""SELECT fr.*, f.rule_version AS finding_rule_version, f.id AS source_finding_id,
+                       f.is_current, f.job_id AS source_job_id
+                FROM finding_reviews fr JOIN rule_findings f ON f.id=fr.finding_id
+                JOIN scan_jobs j ON j.id=f.job_id AND j.deleted_at IS NULL
+                WHERE f.document_id=? AND f.rule_code=? AND {finding_key_sql("f")}=?
+                  AND (f.job_id=? OR (f.id=? AND fr.id=?))
+                ORDER BY fr.id""",
+            (payload["document_id"], payload["rule_code"], stable_key, payload["job_id"],
+             payload.get("review_origin_id"), payload.get("review_origin_event_id")),
+        ).fetchall()
     fields = [dict(item) for item in evidence_rows]
     if not fields and payload.get("evidence_json"):
         try:
@@ -969,7 +1031,7 @@ async def finding_evidence(finding_id: int, _user: CurrentUser = Depends(require
             {"field_name": "机器状态", "raw_value": payload.get("machine_status") or ""},
             {"field_name": "置信度", "raw_value": str(payload.get("confidence") or "")},
             {"field_name": "规则版本", "raw_value": payload.get("rule_version") or ""},
-            {"field_name": "人工状态", "raw_value": payload.get("human_status") or ""},
+            {"field_name": "人工状态", "raw_value": payload["human_status_label"]},
         ]
     if payload.get("district") == "普陀区":
         payload["body_text"] = clean_putuo_body_text(
@@ -978,29 +1040,8 @@ async def finding_evidence(finding_id: int, _user: CurrentUser = Depends(require
     payload["evidence_fields"] = fields
     # Remove fixed page/body exclusive presentation expectation — keep fields for compat
     payload["display_mode"] = "dynamic_fields"
-    # Immutable review history across lineage (same stable_key / superseded chain)
-    with db.connect() as conn:
-        stable = payload.get("stable_key") or f"{payload.get('document_id')}:{payload.get('rule_code')}"
-        history = conn.execute(
-            """SELECT fr.* FROM finding_reviews fr
-            JOIN rule_findings f ON f.id=fr.finding_id
-            WHERE f.job_id=? AND (f.stable_key=? OR f.id=? OR f.superseded_by=? OR ? IN (
-                SELECT id FROM rule_findings WHERE superseded_by=f.id
-            ))
-            ORDER BY fr.id""",
-            (payload.get("job_id"), stable, finding_id, finding_id, finding_id),
-        ).fetchall()
-        # Simpler reliable query:
-        history = conn.execute(
-            """SELECT fr.*, f.rule_version AS finding_rule_version, f.id AS source_finding_id, f.is_current
-            FROM finding_reviews fr
-            JOIN rule_findings f ON f.id=fr.finding_id
-            WHERE f.job_id=? AND f.document_id=? AND f.rule_code=?
-            ORDER BY fr.id""",
-            (payload.get("job_id"), payload.get("document_id"), payload.get("rule_code")),
-        ).fetchall()
     payload["review_history"] = [dict(r) for r in history]
-    payload["stable_key"] = payload.get("stable_key") or f"{payload.get('document_id')}:{payload.get('rule_code')}"
+    payload["stable_key"] = stable_key
     return payload
 
 
@@ -1022,10 +1063,16 @@ async def review_finding(
         "unreviewed": "pending",
         "needs_more_evidence": "pending",
     }[human]
+    from app.repository import refresh_job_counts
+
     with db.connect() as conn:
-        finding = conn.execute("SELECT * FROM rule_findings WHERE id=?", (finding_id,)).fetchone()
+        conn.execute("BEGIN IMMEDIATE")
+        finding = conn.execute(
+            f"SELECT f.* FROM rule_findings f WHERE f.id=? AND {EFFECTIVE_FINDING_SQL}",
+            (finding_id,),
+        ).fetchone()
         if not finding:
-            raise HTTPException(404, "问题记录不存在")
+            raise HTTPException(404, "问题记录不存在或已被替代")
         before = dict(finding)
         machine = finding["machine_status"] if "machine_status" in finding.keys() and finding["machine_status"] else finding["review_status"]
         review_status = legacy_review_status(machine, human)
@@ -1054,9 +1101,11 @@ async def review_finding(
             ),
         )
         conn.execute(
-            "UPDATE rule_findings SET review_status=?, human_status=? WHERE id=?",
+            """UPDATE rule_findings SET review_status=?, human_status=?,
+               review_origin_id=NULL, review_origin_event_id=NULL, manual_recheck=0 WHERE id=?""",
             (review_status, human, finding_id),
         )
+        counts = refresh_job_counts(conn, int(before["job_id"]))
     ip, ua = _client_meta(request)
     auth.audit(
         actor=user,
@@ -1068,31 +1117,6 @@ async def review_finding(
         ip=ip,
         user_agent=ua,
     )
-    # Recompute job counters after review
-    job_id = int(before["job_id"])
-    from app.finding_counts import compute_counts_from_rows
-    with db.connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM rule_findings WHERE job_id=? AND COALESCE(is_current,1)=1",
-            (job_id,),
-        ).fetchall()
-        counts = compute_counts_from_rows([dict(r) for r in rows])
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(scan_jobs)")}
-        if "formal_finding_count" in cols:
-            conn.execute(
-                """UPDATE scan_jobs SET
-                    finding_count=?, finding_total_count=?, formal_finding_count=?,
-                    suspected_count=?, hint_count=?, insufficient_data_count=?,
-                    collection_error_count=?, auto_excluded_count=?,
-                    human_dismissed_count=?, human_confirmed_count=?
-                WHERE id=?""",
-                (
-                    counts["finding_count"], counts["finding_total_count"], counts["formal_finding_count"],
-                    counts["suspected_count"], counts["hint_count"], counts["insufficient_data_count"],
-                    counts["collection_error_count"], counts["auto_excluded_count"],
-                    counts["human_dismissed_count"], counts["human_confirmed_count"], job_id,
-                ),
-            )
     return {"ok": True, "human_status": human, "review_status": review_status, "counts": counts}
 
 
@@ -1367,6 +1391,8 @@ async def rule_degradation_endpoint(
 # ===================== M3: PDF / OCR / Three-way compare =====================
 
 class PdfProcessRequest(BaseModel):
+    job_id: int | None = None
+    snapshot_id: int | None = None
     pdf_payload_b64: str
     page_title: str = ""
     page_document_number: str = ""
@@ -1378,6 +1404,9 @@ class PdfProcessRequest(BaseModel):
 
 
 class AttachmentProcessRequest(BaseModel):
+    job_id: int | None = None
+    snapshot_id: int | None = None
+    attachment_id: int | None = None
     url: str
     filename: str
     expected_kind: str = ""
@@ -1435,17 +1464,17 @@ async def pdf_compare_status(doc_id: int, _user: CurrentUser = Depends(require_l
         if not doc:
             raise HTTPException(404, "文档不存在")
         findings = conn.execute(
-            """SELECT id, rule_code, severity, detail, page_value, body_value,
+            f"""SELECT id, job_id, rule_code, severity, detail, page_value, body_value,
                 evidence, machine_status, human_status, created_at
-            FROM rule_findings
-            WHERE document_id=? AND rule_code LIKE 'PDF-%'
+            FROM rule_findings f
+            WHERE {OPEN_PROBLEM_RULE} AND f.document_id=? AND f.rule_code LIKE 'PDF-%'
             ORDER BY id DESC""",
             (doc_id,),
         ).fetchall()
         evidence_rows = conn.execute(
-            """SELECT fe.* FROM finding_evidence fe
-            JOIN rule_findings rf ON rf.id=fe.finding_id
-            WHERE rf.document_id=? AND rf.rule_code LIKE 'PDF-%'""",
+            f"""SELECT fe.*, f.job_id FROM finding_evidence fe
+            JOIN rule_findings f ON f.id=fe.finding_id
+            WHERE {OPEN_PROBLEM_RULE} AND f.document_id=? AND f.rule_code LIKE 'PDF-%'""",
             (doc_id,),
         ).fetchall()
     import json as _json
@@ -1471,11 +1500,11 @@ async def pdf_evidence(doc_id: int, _user: CurrentUser = Depends(require_login))
     """Return all PDF finding evidence (page numbers + bbox) for a document."""
     with db.connect() as conn:
         rows = conn.execute(
-            """SELECT fe.id, fe.finding_id, fe.page_number, fe.bbox, fe.confidence,
-                fe.source_type, fe.raw_value, fe.excerpt, rf.rule_code
+            f"""SELECT fe.id, f.job_id, fe.finding_id, fe.page_number, fe.bbox, fe.confidence,
+                fe.source_type, fe.raw_value, fe.excerpt, f.rule_code
             FROM finding_evidence fe
-            JOIN rule_findings rf ON rf.id=fe.finding_id
-            WHERE rf.document_id=? AND rf.rule_code LIKE 'PDF-%'""",
+            JOIN rule_findings f ON f.id=fe.finding_id
+            WHERE {OPEN_PROBLEM_RULE} AND f.document_id=? AND f.rule_code LIKE 'PDF-%'""",
             (doc_id,),
         ).fetchall()
     return [dict(r) for r in rows]
@@ -1545,10 +1574,10 @@ async def list_attachments(doc_id: int, _user: CurrentUser = Depends(require_log
             (doc_id,),
         ).fetchall()
         findings = conn.execute(
-            """SELECT id, rule_code, severity, detail, page_value, body_value,
+            f"""SELECT id, job_id, rule_code, severity, detail, page_value, body_value,
                 evidence, machine_status, created_at
-            FROM rule_findings
-            WHERE document_id=? AND rule_code LIKE 'ATT-%'
+            FROM rule_findings f
+            WHERE {OPEN_PROBLEM_RULE} AND f.document_id=? AND f.rule_code LIKE 'ATT-%'
             ORDER BY id DESC""",
             (doc_id,),
         ).fetchall()
@@ -1567,14 +1596,14 @@ async def list_pdf_findings(
     with db.connect() as conn:
         if rule_code:
             rows = conn.execute(
-                """SELECT * FROM rule_findings
-                WHERE rule_code=? ORDER BY id DESC LIMIT ?""",
+                f"""SELECT f.* FROM rule_findings f
+                WHERE {OPEN_PROBLEM_RULE} AND f.rule_code=? ORDER BY id DESC LIMIT ?""",
                 (rule_code, limit),
             ).fetchall()
         else:
             rows = conn.execute(
-                """SELECT * FROM rule_findings
-                WHERE rule_code LIKE 'PDF-%' ORDER BY id DESC LIMIT ?""",
+                f"""SELECT f.* FROM rule_findings f
+                WHERE {OPEN_PROBLEM_RULE} AND f.rule_code LIKE 'PDF-%' ORDER BY id DESC LIMIT ?""",
                 (limit,),
             ).fetchall()
     return [dict(r) for r in rows]
@@ -1599,28 +1628,36 @@ async def pdf_process_endpoint(
         pdf_bytes = base64.b64decode(payload.pdf_payload_b64)
     except Exception as exc:
         raise HTTPException(400, f"base64 解码失败: {exc}") from exc
-    result = process_document_pdf(
-        db,
-        document_id=doc_id,
-        pdf_payload=pdf_bytes,
-        page_title=payload.page_title,
-        page_document_number=payload.page_document_number,
-        page_issuing_agency=payload.page_issuing_agency,
-        page_authored_date=payload.page_authored_date,
-        body_text=payload.body_text,
-        run_ocr=payload.run_ocr,
-        run_compare=payload.run_compare,
-    )
+    try:
+        result = process_document_pdf(
+            db,
+            document_id=doc_id,
+            job_id=payload.job_id,
+            snapshot_id=payload.snapshot_id,
+            pdf_payload=pdf_bytes,
+            page_title=payload.page_title,
+            page_document_number=payload.page_document_number,
+            page_issuing_agency=payload.page_issuing_agency,
+            page_authored_date=payload.page_authored_date,
+            body_text=payload.body_text,
+            run_ocr=payload.run_ocr,
+            run_compare=payload.run_compare,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     ip, ua = _client_meta(request)
     auth.audit(
         actor=user, action="pdf.process", resource_type="policy_documents",
         resource_id=str(doc_id),
-        detail={"pdf_status": result.pdf_status, "ocr_status": result.ocr_status,
+        detail={"job_id": result.job_id, "snapshot_id": result.snapshot_id,
+                "pdf_status": result.pdf_status, "ocr_status": result.ocr_status,
                 "findings": result.findings_generated, "rules": result.rule_codes},
         ip=ip, user_agent=ua,
     )
     return {
         "document_id": result.document_id,
+        "job_id": result.job_id,
+        "snapshot_id": result.snapshot_id,
         "pdf_status": result.pdf_status,
         "ocr_status": result.ocr_status,
         "page_count": result.page_count,
@@ -1647,24 +1684,35 @@ async def attachment_process_endpoint(
             pdf_bytes = base64.b64decode(payload.payload_b64)
         except Exception as exc:
             raise HTTPException(400, f"base64 解码失败: {exc}") from exc
-    result = process_attachment(
-        db,
-        document_id=doc_id,
-        url=payload.url,
-        filename=payload.filename,
-        expected_kind=payload.expected_kind,
-        payload=pdf_bytes,
-        fetch_error=payload.fetch_error,
-    )
+    try:
+        result = process_attachment(
+            db,
+            document_id=doc_id,
+            job_id=payload.job_id,
+            snapshot_id=payload.snapshot_id,
+            attachment_id=payload.attachment_id,
+            url=payload.url,
+            filename=payload.filename,
+            expected_kind=payload.expected_kind,
+            payload=pdf_bytes,
+            fetch_error=payload.fetch_error,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     ip, ua = _client_meta(request)
     auth.audit(
         actor=user, action="attachment.process", resource_type="attachment_records",
-        resource_id=str(doc_id),
-        detail={"url": payload.url, "status": result.status, "kind": result.detected_kind},
+        resource_id=str(result.attachment_id),
+        detail={"document_id": doc_id, "url": payload.url, "status": result.status, "kind": result.detected_kind,
+                "job_id": result.job_id, "snapshot_id": result.snapshot_id,
+                "attachment_id": result.attachment_id},
         ip=ip, user_agent=ua,
     )
     return {
         "status": result.status,
+        "job_id": result.job_id,
+        "snapshot_id": result.snapshot_id,
+        "attachment_id": result.attachment_id,
         "detected_kind": result.detected_kind,
         "notes": result.notes,
     }
@@ -2060,6 +2108,22 @@ async def exclude_recon_endpoint(
 
 # ===================== M5: Reading Linkage / Media / Interpretation / Rectification =====================
 
+def _check_observation_scope(job_id: int | None, document_id: int) -> None:
+    if job_id is None:
+        with db.connect() as conn:
+            if not conn.execute("SELECT 1 FROM policy_documents WHERE id=?", (document_id,)).fetchone():
+                raise HTTPException(404, "文件不存在")
+    else:
+        with db.connect() as conn:
+            bound = conn.execute(
+                """SELECT 1 FROM document_snapshots d JOIN scan_jobs j ON j.id=d.job_id
+                   WHERE d.document_id=? AND d.job_id=? AND j.deleted_at IS NULL""",
+                (document_id, job_id),
+            ).fetchone()
+        if not bound:
+            raise HTTPException(400, "该任务中没有可核实的文件快照")
+
+
 class ReadingCheckRequest(BaseModel):
     job_id: int | None = None
     button_label: str = ""
@@ -2070,7 +2134,7 @@ class ReadingCheckRequest(BaseModel):
     http_status: int | None = None
     page_status: str = "unknown"
     page_title: str = ""
-    page_body_length: int = 0
+    page_body_length: int | None = Field(default=None, ge=0)
     has_no_data_placeholder: bool = False
 
 
@@ -2084,6 +2148,7 @@ async def record_reading_check_endpoint(
 ):
     """Record a reading/handling linkage check for a document (M5)."""
     from app.reading_linkage import ReadingLinkageInput, record_reading_check
+    _check_observation_scope(payload.job_id, doc_id)
     result = record_reading_check(db, ReadingLinkageInput(
         document_id=doc_id, job_id=payload.job_id,
         button_label=payload.button_label, button_selector=payload.button_selector,
@@ -2198,7 +2263,10 @@ async def create_interpretation_endpoint(
     auth: AuthService = Depends(get_auth_service),
 ):
     """Create a policy interpretation record for a document (M5)."""
-    from app.interpretation import InterpretationInput, create_interpretation
+    from app.interpretation import INTERPRETATION_TYPES, InterpretationInput, create_interpretation
+    _check_observation_scope(None, doc_id)
+    if payload.interpretation_type not in {*INTERPRETATION_TYPES, "unknown"}:
+        raise HTTPException(400, "不支持的解读类型")
     interp_id = create_interpretation(db, InterpretationInput(
         document_id=doc_id, interpretation_type=payload.interpretation_type,
         interpretation_url=payload.interpretation_url, title=payload.title,
@@ -2225,9 +2293,12 @@ class InterpretationCheckRequest(BaseModel):
     image_status: str = "unknown"
     has_video: bool | None = None
     video_status: str = "unknown"
-    page_body_length: int = 0
+    page_body_length: int | None = Field(default=None, ge=0)
     is_empty_page: bool = False
     published_at_present: bool | None = None
+    matched_target: bool | None = None
+    target_url_mismatch: bool = False
+    interpretation_type: str = ""
 
 
 @app.post("/api/interpretations/{interp_id}/check")
@@ -2240,6 +2311,13 @@ async def record_interpretation_check_endpoint(
 ):
     """Record a check for a policy interpretation (M5)."""
     from app.interpretation import InterpretationCheckInput, record_interpretation_check
+    with db.connect() as conn:
+        source = conn.execute(
+            "SELECT document_id,interpretation_type FROM policy_interpretations WHERE id=?", (interp_id,)
+        ).fetchone()
+    if not source:
+        raise HTTPException(404, "解读记录不存在")
+    _check_observation_scope(payload.job_id, source["document_id"])
     result = record_interpretation_check(db, InterpretationCheckInput(
         interpretation_id=interp_id, job_id=payload.job_id,
         link_status=payload.link_status, http_status=payload.http_status,
@@ -2248,6 +2326,8 @@ async def record_interpretation_check_endpoint(
         page_body_length=payload.page_body_length,
         is_empty_page=payload.is_empty_page,
         published_at_present=payload.published_at_present,
+        matched_target=payload.matched_target, target_url_mismatch=payload.target_url_mismatch,
+        interpretation_type=payload.interpretation_type or source["interpretation_type"],
     ))
     ip, ua = _client_meta(request)
     auth.audit(
@@ -2297,14 +2377,17 @@ async def create_rectification_task_endpoint(
 ):
     """Create a rectification task (M5)."""
     from app.rectification import RectificationTaskInput, create_task
-    result = create_task(db, RectificationTaskInput(
-        finding_id=payload.finding_id, document_id=payload.document_id,
-        rule_code=payload.rule_code, title=payload.title, description=payload.description,
-        responsible_unit=payload.responsible_unit, responsible_person=payload.responsible_person,
-        deadline=payload.deadline, priority=payload.priority,
-        parent_task_id=payload.parent_task_id,
-        before_evidence_json=payload.before_evidence,
-    ), actor=user.username)
+    try:
+        result = create_task(db, RectificationTaskInput(
+            finding_id=payload.finding_id, document_id=payload.document_id,
+            rule_code=payload.rule_code, title=payload.title, description=payload.description,
+            responsible_unit=payload.responsible_unit, responsible_person=payload.responsible_person,
+            deadline=payload.deadline, priority=payload.priority,
+            parent_task_id=payload.parent_task_id,
+            before_evidence_json=payload.before_evidence,
+        ), actor=user.username)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     ip, ua = _client_meta(request)
     auth.audit(
         actor=user, action="rectification.task.create",
@@ -2324,7 +2407,11 @@ class RectificationTransitionRequest(BaseModel):
     actor: str = ""
     reason: str = ""
     feedback_notes: str = ""
-    after_evidence: list[dict] = Field(default_factory=list)
+    after_evidence: list[dict] = Field(
+        default_factory=list,
+        description="复查通过/销号需本轮反馈上传后的新快照。GET 任务详情 after_evidence_template，"
+                    "核对后填写原文 excerpt；PDF/附件用该模板中的实测文件摘要。人工核查须说明 reason。",
+    )
     deadline: str | None = None
 
 
@@ -2338,13 +2425,16 @@ async def transition_rectification_task_endpoint(
 ):
     """Transition a rectification task status (M5)."""
     from app.rectification import transition_status
-    result = transition_status(
-        db, task_id, payload.to_status,
-        actor=payload.actor or user.username, reason=payload.reason,
-        feedback_notes=payload.feedback_notes,
-        after_evidence=payload.after_evidence or None,
-        deadline=payload.deadline,
-    )
+    try:
+        result = transition_status(
+            db, task_id, payload.to_status,
+            actor=user.username, reason=payload.reason,
+            feedback_notes=payload.feedback_notes,
+            after_evidence=payload.after_evidence if "after_evidence" in payload.model_fields_set else None,
+            deadline=payload.deadline,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     ip, ua = _client_meta(request)
     auth.audit(
         actor=user, action="rectification.task.transition",
@@ -2466,6 +2556,7 @@ async def ocr_queue_enqueue_endpoint(
 ):
     """将文档入队 OCR 处理（M6-4）。"""
     from app.ocr_queue import enqueue
+    _check_observation_scope(payload.job_id, doc_id)
     item_id = enqueue(
         db, doc_id, job_id=payload.job_id, priority=payload.priority,
         max_attempts=payload.max_attempts, requested_by=user.username,
@@ -2616,16 +2707,12 @@ async def overview_endpoint(_user: CurrentUser = Depends(require_login)):
     供「首页总览」导航项渲染仪表盘。
     """
     with db.connect() as conn:
-        jobs = conn.execute(
-            "SELECT * FROM scan_jobs WHERE deleted_at IS NULL ORDER BY id DESC LIMIT 30"
-        ).fetchall()
+        jobs = db.list_jobs(limit=30)
         finding_buckets = {"confirmed_problem": 0, "suspected": 0, "insufficient_data": 0,
                             "collection_error": 0, "auto_excluded": 0, "human_excluded": 0,
                             "customer_formal": 0, "total": 0}
         finding_rows = conn.execute(
-            "SELECT f.* FROM rule_findings f JOIN scan_jobs j ON j.id=f.job_id"
-            " WHERE COALESCE(f.is_current,1)=1 AND j.deleted_at IS NULL"
-            f" AND {OPEN_PROBLEM_RULE}"
+            f"SELECT f.* FROM rule_findings f WHERE {OPEN_PROBLEM_RULE}"
         ).fetchall()
         for finding_row in finding_rows:
             item = enrich_finding_row(dict(finding_row))
@@ -2656,7 +2743,7 @@ async def overview_endpoint(_user: CurrentUser = Depends(require_login)):
             "SELECT COUNT(*) FROM reconciliation_matches"
         ).fetchone()[0] if _table_exists(conn, "reconciliation_matches") else 0
     return {
-        "jobs": [dict(j) for j in jobs],
+        "jobs": jobs,
         "jobs_active": int(jobs_active),
         "sites_total": sites_total,
         "finding_buckets": finding_buckets,
@@ -2739,7 +2826,12 @@ async def nav_items_endpoint(user: CurrentUser | None = Depends(get_optional_use
         return []
     user_roles = set(user.roles)
     visible = []
-    for item in NAV_ITEMS:
+    items = list(NAV_ITEMS)
+    if city_enabled():
+        items.insert(11, {"key": "city-recon", "label": "市库同步核查", "group": "quality",
+                          "api": "/api/city-recon", "icon": "recon",
+                          "description": "淮安、宿迁 · 市库与原发逐件对账"})
+    for item in items:
         required_roles = item.get("roles")
         if required_roles and not (user_roles & set(required_roles)):
             continue

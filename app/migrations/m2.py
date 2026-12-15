@@ -116,15 +116,15 @@ def _init_auto_confirm_flags(conn: sqlite3.Connection) -> None:
 
     placeholders = ",".join("?" for _ in STRICT_AUTO_CONFIRM_RULES)
     rows = conn.execute(
-        f"SELECT rule_id, allow_customer_output, auto_confirm_allowed FROM rule_versions "
+        f"SELECT id, rule_id, allow_customer_output, auto_confirm_allowed FROM rule_versions "
         f"WHERE rule_id IN ({placeholders})",
         tuple(STRICT_AUTO_CONFIRM_RULES),
     ).fetchall()
     for row in rows:
         if int(row["auto_confirm_allowed"]) == 0 and int(row["allow_customer_output"]) == 1:
             conn.execute(
-                "UPDATE rule_versions SET auto_confirm_allowed=1 WHERE rule_id=?",
-                (row["rule_id"],),
+                "UPDATE rule_versions SET auto_confirm_allowed=1 WHERE id=? AND degraded=0",
+                (row["id"],),
             )
 
 
@@ -142,7 +142,8 @@ def apply_m2_schema(conn: sqlite3.Connection) -> dict[str, Any]:
     except sqlite3.Error:
         pass
     conn.executescript(M2_SCHEMA)
-    _init_auto_confirm_flags(conn)
+    if not _migration_applied(conn):
+        _init_auto_confirm_flags(conn)
     after_tables = {
         r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     }

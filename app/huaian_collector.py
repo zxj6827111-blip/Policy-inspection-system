@@ -1,17 +1,19 @@
 from __future__ import annotations
 
+import json
 import re
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from math import ceil
 from urllib import robotparser
 from urllib.parse import urljoin, urlparse
 
 from playwright.async_api import Browser, Page
 
-from app.collector import BrowserCollector, parse_iso_date
+from app.collector import BrowserCollector, comparable_title, is_attachment_url
 from app.config import ScanTarget
 from app.domain import DetailInspection, ItemReviewRequired, PolicyListItem, PolicyRecord, RelatedLink, SafetyPause
-from app.rules import extract_authored_date, extract_declared_document_numbers
+from app.jiangsu_policy import regional_signature_date, secondary_role
+from app.rules import extract_declared_document_numbers
 from app.safety import SafetyController
 
 
@@ -22,7 +24,7 @@ HUAIAN_PAGE_SIZE = 100
 HUAIAN_MAX_EMPTY_PAGES = 1
 # 县区文件栏目使用各县区独立政府域名（全量列表实测固定集合）。
 HUAIAN_COUNTY_HOSTS = frozenset({
-    "www.zghy.gov.cn",     # 洪泽区
+    "www.zghy.gov.cn",     # 淮阴区（页面所在站点，不等同发文机关）
     "www.jinhu.gov.cn",    # 金湖县
     "www.zghaq.gov.cn",    # 淮安区
     "www.xuyi.gov.cn",     # 盱眙县
@@ -46,10 +48,26 @@ def is_huaian_trusted_host(host: str) -> bool:
     return host in HUAIAN_COUNTY_HOSTS
 
 
-def parse_huaian_date(value: str) -> date | None:
-    if not value:
+def _trusted_detail_url(url: str) -> bool:
+    parsed = urlparse(url)
+    return (parsed.scheme in {"https", "http"} and parsed.username is None
+            and parsed.password is None and is_huaian_trusted_host(parsed.netloc))
+
+
+def parse_huaian_date(value: str | int | None) -> date | None:
+    """Public list uses Unix seconds or milliseconds; display dates use local civil time."""
+    local = timezone(timedelta(hours=8))
+    raw = str(value or "").strip()
+    try:
+        if re.fullmatch(r"[0-9]{10}(?:[0-9]{3})?", raw):
+            # Truncate milliseconds without float rounding across midnight.
+            return datetime.fromtimestamp(int(raw[:10]), tz=local).date()
+        if not re.match(r"^\d{4}-\d\d-\d\d(?:[ T]|$)", raw):
+            return None
+        moment = datetime.fromisoformat(raw)
+        return moment.astimezone(local).date() if moment.tzinfo else moment.date()
+    except (ValueError, OverflowError, OSError):
         return None
-    return parse_iso_date(str(value).strip()[:10])
 
 
 def normalize_label(value: str) -> str:
@@ -68,17 +86,24 @@ def clean_field(value: str | None) -> str:
 async def extract_huaian_table_values(page: Page) -> dict[str, str]:
     """淮安详情页元数据表按行读取标签/值，跳过隐藏行。
 
-    兼容两套表格：
+    兼容三套元数据模板：
     - 主站/子域: table.wk1（标签/值单元格相邻配对）
     - 县区站: table.xxgk_table（tdlab 标签 + 后续 td 值，标签含全角空格）
+    - 官网移动版 /xxgk/m/: .meta-data dd（label + .display-block）
     """
     rows = page.locator("table.wk1 tr, table.xxgk_table tr")
     if not await rows.count():
-        return {}
+        rows = page.locator(".meta-data dd")
+        if not await rows.count():
+            return {}
     pairs = await rows.evaluate_all(
         """trs => trs.map(tr => {
             const style = window.getComputedStyle(tr);
-            if (style.display === 'none') return null;
+            if (style.display === 'none' || style.visibility === 'hidden' || !tr.getClientRects().length) return null;
+            if (tr.tagName === 'DD') {
+                return [{label: tr.querySelector('label')?.innerText,
+                         value: tr.querySelector('.display-block')?.innerText}];
+            }
             const cells = Array.from(tr.querySelectorAll('td'));
             const out = [];
             for (let i = 0; i < cells.length; i++) {
@@ -98,12 +123,14 @@ async def extract_huaian_table_values(page: Page) -> dict[str, str]:
         if not row:
             continue
         for pair in row:
-            label = normalize_label(str(pair.get("label") or ""))
+            label = normalize_label(str(pair.get("label") or "")).rstrip("：:")
             if not label:
                 continue
-            value = str(pair.get("value") or "").strip()
+            value = clean_field(pair.get("value"))
             if label not in values:
                 values[label] = value
+            elif label in (*HUAIAN_METADATA_LABELS, "时效说明", "失效日期") and comparable_title(values[label]) != comparable_title(value):
+                raise ItemReviewRequired(f"淮安可见表头“{label}”的取值冲突", "detail_metadata")
     return values
 
 
@@ -155,7 +182,7 @@ class HuaianCollector(BrowserCollector):
         record_id = record.get("id")
         if record_id is not None and str(record_id).strip() != "":
             return f"{self.target.key}|id:{record_id}"
-        raw_url = str(record.get("path") or "").strip()
+        raw_url = str(record.get("link") or record.get("path") or "").strip()
         if not raw_url:
             raise SafetyPause("淮安市官网列表记录缺少稳定身份（id/path），采集器需要更新")
         return f"{self.target.key}|url:{urljoin(record.get('domain') or self.list_url, raw_url)}"
@@ -164,15 +191,12 @@ class HuaianCollector(BrowserCollector):
         title = str(record.get("title") or "").strip()
         path = str(record.get("path") or "").strip()
         domain = str(record.get("domain") or "").strip()
-        if not title or not path:
-            raise SafetyPause("淮安市官网列表记录缺少标题或详情地址，采集器需要更新")
         link = str(record.get("link") or "").strip()
-        if link:
-            url = urljoin(domain, link)
-        else:
-            url = urljoin(domain, path)
+        if not title or not (link or path):
+            raise SafetyPause("淮安市官网列表记录缺少标题或详情地址，采集器需要更新")
+        url = urljoin(domain, link or path)
         # 外链记录（非本域/子域/县区可信域）保留在列表计数中，但不打开详情。
-        trusted = is_huaian_trusted_host(urlparse(url).netloc)
+        trusted = _trusted_detail_url(url)
         published = parse_huaian_date(str(record.get("release_time") or ""))
         identity = self._record_identity(record)
         return PolicyListItem(
@@ -228,22 +252,24 @@ class HuaianCollector(BrowserCollector):
                 raise SafetyPause(
                     "淮安市官网列表接口数据结构发生变化（JSON 解析失败），采集器需要更新"
                 ) from exc
-            value = payload.get("value")
+            value = payload.get("value") if isinstance(payload, dict) else None
             if not isinstance(value, dict):
                 raise SafetyPause("淮安市官网列表接口数据结构发生变化，采集器需要更新")
-            total = int(value.get("total") or 0)
-            records = value.get("list")
-            if not isinstance(records, list) or total < 0:
+            raw_total, records = value.get("total"), value.get("list")
+            if not isinstance(records, list) or not re.fullmatch(r"[0-9]+", str(raw_total)):
+                raise SafetyPause("淮安市官网列表未声明有效总量或记录，不能确认覆盖")
+            total = int(raw_total)
+            if any(not isinstance(row, dict) for row in records) or (not total and records):
                 raise SafetyPause("淮安市官网列表接口数据结构发生变化，采集器需要更新")
-            if self._declared_total_count is None and total > 0:
+            if self._declared_total_count is None:
                 self._declared_total_count = total
-            if self._declared_total_count is not None and total != self._declared_total_count and total > 0:
+            if total != self._declared_total_count:
                 raise SafetyPause(
                     f"淮安市官网列表总量在扫描期间发生变化：{self._declared_total_count} -> {total}"
                 )
             if self._declared_total_count is not None and self._declared_total_count > 0:
                 declared_pages = ceil(self._declared_total_count / self.page_size)
-                if page_number <= declared_pages and records:
+                if page_number <= declared_pages:
                     expected_rows = self.page_size if page_number < declared_pages else (
                         self._declared_total_count - self.page_size * (declared_pages - 1)
                     )
@@ -312,91 +338,221 @@ class HuaianCollector(BrowserCollector):
 
     async def open_item(self, item: PolicyListItem) -> DetailInspection:
         if item.doc_flag == "external":
-            # 外链记录：保留列表计数，不打开详情，不产生问题。
-            return DetailInspection(record=None, header_detected=False)
-        assert self.context
-        detail_page = await self.context.new_page()
-        try:
-            response = await self.safe_goto(detail_page, item.url)
-            await detail_page.wait_for_timeout(1000)
-            if response and response.status >= 400:
-                raise ItemReviewRequired(
-                    f"详情页返回 HTTP {response.status}", "detail_load"
-                )
-            detail = await self._parse_huaian_detail(detail_page, item.title)
-            if detail.record is not None:
-                await self._precheck_detail_links(detail_page, detail.record.related_links)
-            return detail
-        finally:
-            await detail_page.close()
+            raise ItemReviewRequired("淮安列表指向非本站来源，未打开详情", "detail_scope")
+        return await self.open_detail_url(item.district, item.url, item.title)
 
     async def open_detail_url(self, _district: str, url: str, fallback_title: str) -> DetailInspection:
-        if not is_huaian_trusted_host(urlparse(url).netloc):
-            return DetailInspection(record=None, header_detected=False)
+        if not _trusted_detail_url(url):
+            raise ItemReviewRequired("淮安详情来源未核实，未打开详情", "detail_scope")
         assert self.context
-        detail_page = await self.context.new_page()
+        page = await self.context.new_page()
         try:
-            response = await self.safe_goto(detail_page, url)
-            await detail_page.wait_for_timeout(1000)
-            if response and response.status >= 400:
-                raise ItemReviewRequired(
-                    f"详情页返回 HTTP {response.status}", "detail_load"
-                )
-            detail = await self._parse_huaian_detail(detail_page, fallback_title)
-            if detail.record is not None:
-                await self._precheck_detail_links(detail_page, detail.record.related_links)
+            response = await self.safe_goto(page, url)
+            await page.wait_for_timeout(1000)
+            if not response or not 200 <= response.status < 300:
+                status = response.status if response else "未知"
+                raise ItemReviewRequired(f"淮安详情页 HTTP {status}，未能核实", "detail_load")
+            if not _trusted_detail_url(page.url) or not self._same_link_target(page.url, url):
+                raise ItemReviewRequired("淮安详情页跳转，未核实是否原记录", "detail_redirect")
+            detail = await self._parse_huaian_detail(page, fallback_title)
+            if detail.record and fallback_title and comparable_title(detail.record.title) != comparable_title(fallback_title):
+                raise ItemReviewRequired("淮安列表与详情标题不对应，需核实原记录", "detail_identity")
+            if detail.record:
+                await self._precheck_detail_links(page, detail.record.related_links)
             return detail
         finally:
-            await detail_page.close()
+            await page.close()
+
+    def _detail_link_scopes(self) -> dict[str, str]:
+        return {
+            "详情页正文": ".wz3, .nr-zw, .nr-wz3, .list-rr > .nr, #artical.artical",
+            "详情页侧栏": "#podecipDiv, #wh.wh",
+        }
+
+    def _classify_scoped_link(self, source_area: str, label: str, context: str, url: str) -> str:
+        # Do not infer a document from an unqualified citation or entire section title.
+        name = comparable_title(label)
+        if name in {"首页", "返回首页", "网站首页", "网站地图", "联系我们", "站点地图"}:
+            return ""
+        if url and (
+            not url.startswith(("https://", "http://"))
+            or urlparse(url).path.rstrip("/").split("/")[-1].lower() in {
+                "", "index.htm", "index.html", "index.shtml", "index_o.html"
+            }
+        ):
+            return ""
+        if is_attachment_url(url) or name.startswith("附件"):
+            return "附件"
+        prefix = comparable_title(context).rstrip(":")
+        if prefix.endswith(("政策原文", "文件原文", "查看原文", "相关原文")) or name in {"政策原文", "文件原文"}:
+            return "政策原文"
+        if prefix.endswith(("政策解读", "相关解读")) or _is_interpretation(name):
+            return "政策解读"
+        if source_area == "详情页侧栏" and name:
+            return "关联阅读"
+        return ""
 
     async def _parse_huaian_detail(self, page: Page, fallback_title: str) -> DetailInspection:
-        text = await page.locator("body").inner_text()
-        title_locator = page.locator("h1")
-        title = (await title_locator.first.inner_text()).strip() if await title_locator.count() else fallback_title
-        values = await extract_huaian_table_values(page)
-        header_detected = any(label in values for label in HUAIAN_METADATA_LABELS)
-        if not header_detected:
-            return DetailInspection(record=None, header_detected=False)
+        text = (await page.locator("body").inner_text()).strip()
+        if any(marker in text[:300] for marker in (
+            "页面不存在", "内容不存在", "访问出错", "系统错误", "您访问的页面", "JFE Forbidden"
+        )):
+            raise ItemReviewRequired("淮安详情页返回错误页，未取得正文", "detail_load")
 
-        missing_fields = [label for label in HUAIAN_METADATA_LABELS if not values.get(label)]
-        invalid_fields = []
-        published = parse_huaian_date(values.get("公开日期"))
-        if values.get("公开日期") and not published:
-            invalid_fields.append("公开日期（格式无效）")
-        body_locator = page.locator(".wz3")
-        body_text = (
-            await body_locator.first.inner_text()
-            if await body_locator.count()
-            else text
+        values = await extract_huaian_table_values(page)
+        meta = await page.locator("meta[name=ArticleTitle], meta[name=ColumnName], meta[name=PubDate]").evaluate_all(
+            "els => els.map(el => [el.name, el.content.trim()])"
         )
-        authored = extract_authored_date(body_text, values.get("发布机构") or "")
-        links = await self._extract_huaian_detail_links(page, page.url)
+        meta = dict(meta)
+        title = values.get("名称") or meta.get("ArticleTitle")
+        if not title:
+            for selector in (".nr-bt, .list-rr > .bt, .wk > .bt", "h1"):
+                headings = page.locator(selector)
+                if await headings.count():
+                    title = clean_field(await headings.first.inner_text())
+                    if title:
+                        break
+        title = title or fallback_title
+        interpretation = _is_interpretation(title) or _is_interpretation(meta.get("ColumnName", ""))
+        repost = bool(re.match(r"^[（(【\[]?(转载|转发自|转自)", title.strip()))
+        has_table = any(label in values for label in HUAIAN_METADATA_LABELS)
+        # An interpretation may use exactly the same disclosure grid as the
+        # original. The original's document number is not mandatory here.
+        header = has_table and not (interpretation or repost)
+        missing = [label for label in HUAIAN_METADATA_LABELS if not values.get(label)] if header else []
+        invalid = []
+        published = parse_huaian_date(values.get("公开日期"))
+        if header and values.get("公开日期") and not published:
+            invalid.append("公开日期（格式无效）")
+        if not has_table:
+            block = page.locator(".nr-time, .list-rr > p")
+            visible_date = (await block.first.inner_text()).strip() if await block.count() else ""
+            match = re.search(r"(?:发布日期|发布时间|时间)\s*[:：]\s*(\d{4}-\d\d-\d\d)", visible_date)
+            published = parse_huaian_date(match[1] if match else meta.get("PubDate", ""))
+
+        body_text = ""
+        nonlinks = ""
+        has_image = False
+        for selector in (".wz3", ".nr-zw", ".nr-wz3", ".list-rr > .nr", "#artical.artical"):
+            container = page.locator(selector)
+            if await container.count():
+                # Never use the whole page as document text. A PDF filename is
+                # not the text of that PDF, nor proof of its declared number.
+                parts = await container.evaluate_all("""els => els.filter(el =>
+                    el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden'
+                ).map(el => {
+                    const copy = el.cloneNode(true);
+                    copy.querySelectorAll('a, script, style, noscript').forEach(node => node.remove());
+                    return {
+                        text: el.innerText.trim(),
+                        nonlinks: copy.textContent.trim(),
+                        image: !!el.querySelector('img[src]:not([src*="fileTypeImages/"])')
+                    };
+                })""")
+                if parts:
+                    body_text = "\n".join(row["text"] for row in parts).strip()
+                    nonlinks = "".join(row.get("nonlinks", row["text"]) for row in parts)
+                    has_image = any(row["image"] for row in parts)
+                    if body_text or has_image:
+                        break
+        links = await self._extract_huaian_detail_links(page, page.url, title)
+        if not re.sub(r"(?:政策解读|政策原文|关联阅读|附件|下载|[:\s\d、.])+", "", comparable_title(nonlinks)):
+            body_text = ""
+        reasons: list[str] = []
+        if not body_text:
+            if has_image:
+                reasons.append("图像正文，未完成文字识别")
+            elif any(link.kind == "附件" for link in links):
+                reasons.append("仅定位到附件入口，未解析附件正文")
+            elif not (has_table or links):
+                raise ItemReviewRequired("淮安详情模板或正文未识别", "detail_metadata")
+            else:
+                reasons.append("正文未读取")
+        if interpretation:
+            reasons.append("政策解读，不能按原发文件判定元数据")
+        elif repost:
+            reasons.append("转载，需核对原发文件")
+        elif not has_table:
+            reasons.append("无可确认的原发文件表头")
+        elif sum(k in values for k in HUAIAN_METADATA_LABELS) < 2:
+            reasons.append("原发文件表头证据不足，单个标签不能确认模板")
+        # Unrendered links carry manual_review in their own check_result. They
+        # must not suppress independent, well-evidenced checks on the article.
+        if reasons and any(not link.visible for link in links):
+            reasons.append("存在仅声明未呈现的关联链接")
         record = PolicyRecord(
             district="淮安市", title=title, url=page.url,
             source_id=clean_field(values.get("索引号")),
             source_site=self.target.label, issuing_agency=clean_field(values.get("发布机构")),
             page_document_number=clean_field(values.get("文号")),
-            published_date=published, authored_date=authored,
-            body_text=body_text,
-            body_document_numbers=extract_declared_document_numbers(body_text),
-            related_links=links,
-            topic_category=clean_field(values.get("主题分类")),
-            header_detected=True, missing_metadata_fields=[*missing_fields, *invalid_fields],
+            published_date=published, authored_date=regional_signature_date(body_text, values.get("发布机构") or "", "淮安市", require_outer=True),
+            effectiveness=clean_field(values.get("时效说明")),
+            body_text=body_text, body_document_numbers=extract_declared_document_numbers(body_text),
+            related_links=links, topic_category=clean_field(values.get("主题分类")),
+            header_detected=header, missing_metadata_fields=[*missing, *invalid],
         )
         return DetailInspection(
-            record=record, header_detected=True, missing_fields=missing_fields, invalid_fields=invalid_fields,
+            record=record, header_detected=header, missing_fields=missing, invalid_fields=invalid,
+            review_reason="；".join(reasons),
         )
 
-    async def _extract_huaian_detail_links(self, page: Page, url: str) -> list[RelatedLink]:
+    async def _extract_huaian_detail_links(self, page: Page, url: str, title: str = "") -> list[RelatedLink]:
         links: list[RelatedLink] = []
-        body = page.locator(".wz3")
-        if await body.count():
-            for related in await self._extract_visible_links_from_locator(body.first, url, "详情页正文"):
-                if related.kind:
-                    links.append(related)
-        interpret = page.locator("#podecipDiv")
-        if await interpret.count():
-            for related in await self._extract_visible_links_from_locator(interpret.first, url, "详情页侧栏"):
-                if related.kind:
-                    links.append(related)
+        for area, selector in self._detail_link_scopes().items():
+            for link in await self._extract_visible_links_from_locator(page.locator(selector), url, area):
+                _label_reverse_link(link, title)
+                self._add_related_link(links, link)
+
+        # "podecip" is a data-only association declaration. If the website did not
+        # render its controls we can retain the identity, not claim it was visible
+        # or reachable. Never evaluate the source script and never infer reciprocity.
+        scripts = await page.locator("script:not([src])").evaluate_all(
+            "els => els.map(el => el.textContent).filter(t => t.includes('podecip'))"
+        )
+        for source in scripts:
+            match = re.search(r"\bvar\s+podecip\s*=\s*(\[.*?\])\s*;", source, re.S)
+            if not match:
+                continue
+            try:
+                entries = json.loads(match[1])
+            except (ValueError, RecursionError):
+                raise ItemReviewRequired("淮安关联阅读数据未能解析", "detail_links")
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                name, href = entry.get("name"), entry.get("url")
+                if not isinstance(name, str) or not isinstance(href, str) or not name.strip() or not href.strip():
+                    continue
+                target = urljoin(url, href.strip())
+                if target == url or any(self._same_link_target(link.url, target) for link in links):
+                    continue
+                area = "详情页侧栏"
+                kind = self._classify_scoped_link(area, name, "", target)
+                if not kind:
+                    continue
+                link = RelatedLink(kind, target, source_area=area, link_text=name.strip(),
+                                   source_page_url=url, visible=False, interaction_type="declared")
+                _label_reverse_link(link, title)
+                link.check_result = self._link_error_result(
+                    link, "not_rendered", "仅见关联地址声明，未呈现可核实控件，未访问", result="review_required"
+                )
+                self._add_related_link(links, link)
         return links
+
+
+def _is_interpretation(title: str) -> bool:
+    name = comparable_title(title)
+    if re.match(r"^[（(【\[]?(转载|转发自|转自)", name):
+        return False
+    return secondary_role(name) or bool(re.search(
+        r"一图读懂|(?:政策|图文|文字)解读(?:$|[:《(]|[A-Za-z0-9])|图解[《:：]|》的?解读", name
+    ))
+
+
+def _label_reverse_link(link: RelatedLink, title: str) -> None:
+    # A sidebar is not necessarily a back-link: leave unrelated readings neutral.
+    if link.kind != "关联阅读" or not _is_interpretation(title):
+        return
+    subject = re.search(r"《(.+?)》", comparable_title(title))
+    if subject and len(subject[1]) >= 4 and subject[1] in comparable_title(link.link_text):
+        link.kind = "政策原文"

@@ -12,6 +12,7 @@ from app.findings_model import (
     map_legacy_status_to_machine,
 )
 from app.db import utc_now
+from app.jiangsu_policy import LABELS as JIANGSU_LABELS
 
 PHASE1_MIGRATION_ID = "phase1_auth_findings_org_v1"
 
@@ -216,6 +217,7 @@ DEFAULT_RULE_VERSIONS = [
     ("ORG-003", "1.0.0", 0, "联合发文机关证据不一致"),
     ("ORG-004", "1.0.0", 0, "标题主体与实际发文机关冲突"),
     ("ORG-005", "1.0.0", 0, "正文落款与实际发文机关冲突"),
+    *((code, "1.0.0", 0, label + "（仅线索）") for code, label in JIANGSU_LABELS.items()),
 ]
 
 

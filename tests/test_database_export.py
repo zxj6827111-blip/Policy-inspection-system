@@ -108,34 +108,30 @@ def test_export_lists_rectified_findings_in_its_own_sheet(tmp_path, monkeypatch)
     """销号必须能单独导出：否则「本期问题变少了」分不清是网站改了还是根本没复查。"""
     db = Database(tmp_path / "closure.db")
     db.initialize()
-    job_id = db.create_job(["putuo_government"], "incremental", {})
-    db.update_job(job_id, status="completed", coverage_status="complete")
-    with db.connect() as conn:
-        cur = conn.execute(
-            """INSERT INTO policy_documents(
-                district,url,title,content_hash,first_seen_job_id,last_seen_job_id,
-                last_detail_checked_at,first_seen_at,last_seen_at
-            ) VALUES('普陀区','https://example.test/closure','关于某工作的通知','deadbeef',?,?,
-                '2026-10-01','2026-09-01','2026-10-01')""",
-            (job_id, job_id),
-        )
-        document_id = int(cur.lastrowid)
-        conn.execute(
-            """INSERT INTO finding_transitions(
-                job_id,baseline_job_id,document_id,stable_key,rule_code,category,severity,kind,
-                detail,before_value,after_value,source_site,district,title,document_url,recorded_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (job_id, 11, document_id, f"{document_id}:DATE-001", "DATE-001", "日期问题", "high", "closed",
-             "成文日期至发布日期相隔 38 个工作日，超过 20 个工作日", "2026-06-01", "", "市级平台",
-             "普陀区", "关于某工作的通知", "https://example.test/closure", "2026-10-14T00:00:00+00:00"),
-        )
+    from app.db import utc_now
+    from app.rules import WorkdayCalendar, evaluate_record
+
+    baseline = db.create_job(["putuo_government"], "full", {})
+    job_id = db.create_job(["putuo_government"], "incremental", {}, baseline_job_id=baseline)
+    record = PolicyRecord(
+        "普陀区", "关于某工作的通知", "https://example.test/closure", source_site="市级平台",
+        authored_date=date(2024, 1, 2), published_date=date(2024, 5, 1),
+    )
+    repo = Repository(db)
+    repo.save_record(baseline, record, evaluate_record(record, [], WorkdayCalendar()))
+    db.update_job(baseline, status="completed", coverage_status="complete",
+                  completion_kind="full", finished_at=utc_now())
+    record.published_date = date(2024, 1, 3)
+    repo.save_record(job_id, record, evaluate_record(record, [], WorkdayCalendar()))
+    db.update_job(job_id, status="completed", coverage_status="complete",
+                  completion_kind="incremental", finished_at=utc_now())
     monkeypatch.setattr("app.exporter.EXPORT_DIR", tmp_path)
 
     sheet = load_workbook(export_job(db, job_id))["本期整改销号"]
     assert sheet.max_row == 2
     assert sheet["D2"].value == "DATE-001"
     assert "超过 20 个工作日" in sheet["G2"].value
-    assert sheet["I2"].value == 11
+    assert sheet["I2"].value == baseline
 
 
 def test_export_reuses_current_file_until_job_data_changes(tmp_path, monkeypatch):

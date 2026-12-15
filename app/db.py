@@ -147,6 +147,35 @@ CREATE TABLE IF NOT EXISTS scan_job_documents (
     FOREIGN KEY(document_id) REFERENCES policy_documents(id)
 );
 
+CREATE TABLE IF NOT EXISTS regional_selections (
+    job_id INTEGER NOT NULL REFERENCES scan_jobs(id) ON DELETE CASCADE,
+    target_key TEXT NOT NULL, source_label TEXT NOT NULL, identity TEXT NOT NULL,
+    page_number INTEGER NOT NULL, item_index INTEGER NOT NULL,
+    list_digest TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL, selected_at TEXT NOT NULL,
+    document_id INTEGER, snapshot_hash TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(job_id,target_key,identity),
+    UNIQUE(job_id,target_key,page_number,item_index)
+);
+
+CREATE TABLE IF NOT EXISTS regional_link_receipts (
+    job_id INTEGER NOT NULL REFERENCES scan_jobs(id) ON DELETE CASCADE,
+    document_id INTEGER NOT NULL REFERENCES policy_documents(id) ON DELETE CASCADE,
+    snapshot_hash TEXT NOT NULL, anchor_index INTEGER NOT NULL,
+    link_id INTEGER NOT NULL REFERENCES link_checks(id) ON DELETE CASCADE,
+    receipt_json TEXT NOT NULL, digest TEXT NOT NULL,
+    PRIMARY KEY(job_id,document_id,snapshot_hash,anchor_index)
+);
+
+CREATE TABLE IF NOT EXISTS regional_policy_ledger (
+    job_id INTEGER NOT NULL REFERENCES scan_jobs(id),
+    document_id INTEGER NOT NULL REFERENCES policy_documents(id),
+    site_scope TEXT NOT NULL,
+    snapshot_hash TEXT NOT NULL,
+    checks_json TEXT NOT NULL,
+    checks_hash TEXT NOT NULL,
+    PRIMARY KEY(job_id,document_id)
+);
+
 CREATE TABLE IF NOT EXISTS scan_item_results (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id INTEGER NOT NULL,
@@ -371,6 +400,11 @@ class Database:
             self._migrate_m5(conn)
             self._migrate_m6(conn)
             self._migrate_rectify_ledger(conn)
+            from app.migrations.trust_r1 import apply_trust_r1
+
+            apply_trust_r1(conn)
+            from app.migrations.city_recon import migrate
+            migrate(conn)
 
     @staticmethod
     def _migrate_rectify_ledger(conn: sqlite3.Connection) -> None:
@@ -643,8 +677,11 @@ class Database:
     def list_jobs(self, limit: int = 30) -> list[dict[str, Any]]:
         """List jobs with live finding count semantics (formal vs total)."""
         from app.finding_counts import compute_counts_from_rows
+        from app.findings_model import EFFECTIVE_FINDING_SQL
+        from app.task_snapshot import attach_review_counts
 
         with self.connect() as conn:
+            conn.execute("BEGIN")
             rows = conn.execute(
                 """SELECT j.*,
                 (SELECT COUNT(*) FROM scan_item_results s WHERE s.job_id=j.id
@@ -661,8 +698,8 @@ class Database:
             finding_rows = conn.execute(
                 f"""SELECT job_id,rule_code,machine_status,human_status,review_status,
                 allow_customer_output,is_current
-                FROM rule_findings
-                WHERE job_id IN ({placeholders}) AND COALESCE(is_current,1)=1""",
+                FROM rule_findings f
+                WHERE job_id IN ({placeholders}) AND {EFFECTIVE_FINDING_SQL}""",
                 job_ids,
             ).fetchall()
             findings_by_job: dict[int, list[dict[str, Any]]] = {job_id: [] for job_id in job_ids}
@@ -674,6 +711,7 @@ class Database:
                 item = dict(row)
                 item.update(compute_counts_from_rows(findings_by_job[int(item["id"])]))
                 result.append(item)
+            attach_review_counts(conn, result)
             return result
 
     def active_job(self) -> dict[str, Any] | None:

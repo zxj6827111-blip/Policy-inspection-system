@@ -139,6 +139,22 @@ def _seed_document(db: Database, *, title="测试文件", url=None, page_documen
         return int(cur.lastrowid)
 
 
+def _scan_scope(db: Database, doc_id: int, attachment: str = "") -> dict:
+    """A standalone parser no longer attributes its findings to a business scan."""
+    import json
+    from app.db import utc_now
+    with db.connect() as conn:
+        job_id = conn.execute(
+            "SELECT first_seen_job_id FROM policy_documents WHERE id=?", (doc_id,)
+        ).fetchone()[0]
+        links = [{"kind": "附件", "url": attachment}] if attachment else []
+        snapshot = conn.execute(
+            "INSERT INTO document_snapshots(job_id,document_id,captured_at,raw_json) VALUES(?,?,?,?)",
+            (job_id, doc_id, utc_now(), json.dumps({"related_links": links})),
+        )
+        return {"job_id": job_id, "snapshot_id": snapshot.lastrowid}
+
+
 # ---------- Integrity tests ----------
 
 class TestPdfIntegrity:
@@ -425,7 +441,10 @@ class TestAttachments:
     def test_classify_mismatch_extension_vs_content(self):
         from app.pdf.attachments import classify_attachment
         # PNG bytes declared as .pdf
-        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), "white").save(buf, format="PNG")
+        png_bytes = buf.getvalue()
         result = classify_attachment(
             url="https://example.test/fake.pdf", filename="fake.pdf",
             expected_kind="pdf", payload=png_bytes,
@@ -511,7 +530,7 @@ class TestPdfServiceIntegration:
         payload = _make_corrupted_pdf()
         process_document_pdf(
             db, document_id=doc_id, pdf_payload=payload,
-            body_text="", run_ocr=False, run_compare=False,
+            body_text="", run_ocr=False, run_compare=False, **_scan_scope(db, doc_id),
         )
         with db.connect() as conn:
             rows = conn.execute(
@@ -552,6 +571,7 @@ class TestPdfServiceIntegration:
             db, document_id=doc_id, url="https://example.test/missing.pdf",
             filename="missing.pdf", expected_kind="pdf",
             payload=None, fetch_error="404 not found",
+            **_scan_scope(db, doc_id, "https://example.test/missing.pdf"),
         )
         assert result.status == "missing"
         with db.connect() as conn:
@@ -585,3 +605,168 @@ class TestM3Migration:
                 ).fetchone()
                 assert row is not None
                 assert row["version"] == "1.0.0"
+
+
+# ---------- M3 proof boundaries: a header or a failed fetch is not a verified file ----------
+
+def _scan_image_pdf():
+    from PIL import Image, ImageDraw
+    image = Image.new("RGB", (180, 60), "white")
+    ImageDraw.Draw(image).text((12, 15), "Public notice 2026", fill="black")
+    out = io.BytesIO()
+    image.save(out, format="PDF")
+    return out.getvalue()
+
+
+def _package(files):
+    from zipfile import ZipFile
+    out = io.BytesIO()
+    with ZipFile(out, "w") as zf:
+        for name, content in files.items():
+            zf.writestr(name, content)
+    return out.getvalue()
+
+
+def _word_document():
+    return _package({
+        "[Content_Types].xml": """
+            <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+             <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+             <Default Extension="xml" ContentType="application/xml"/>
+             <Override PartName="/word/document.xml"
+              ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+            </Types>""",
+        "_rels/.rels": """
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+             <Relationship Id="rId1" Target="word/document.xml"
+              Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"/>
+            </Relationships>""",
+        "word/document.xml": """
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+             <w:body><w:p><w:r><w:t>Policy notice</w:t></w:r></w:p></w:body>
+            </w:document>""",
+    })
+
+
+def _xlsx():
+    from openpyxl import Workbook
+    out = io.BytesIO()
+    book = Workbook()
+    book.active["A1"] = "Policy notice"
+    book.save(out)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("filename, content, error, outcome, codes", [
+    ("file.pdf", None, "", "review_required", []),
+    ("file.pdf", None, "HTTP 403", "review_required", []),
+    ("file.pdf", b"", "429", "review_required", []),
+    ("file.pdf", None, "timeout /404", "review_required", []),
+    ("file.pdf", b"", "", "review_required", []),
+    ("file.pdf", b"%PDF-1.7", "", "review_required", []),
+    ("file.docx", b"PK\x03\x04", "", "review_required", []),
+    ("file.xlsx", b"PK", "", "review_required", []),
+    ("file.doc", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "", "review_required", []),
+    ("file.pdf", b"<html>access denied</html>", "", "review_required", []),
+    ("file.pdf", _scan_image_pdf, "", "review_required", []),
+    ("file.pdf", _make_corrupted_pdf, "", "broken", []),
+    ("file.pdf", _make_encrypted_pdf, "", "encrypted", []),
+    ("file.pdf", None, "HTTP/1.1 410 Gone", "missing", ["ATT-001"]),
+    ("file.pdf", None, "HTTP 404 Not Found", "missing", ["ATT-001"]),
+    ("file.docx", _xlsx, "", "mismatch", ["ATT-002"]),
+    ("file.xlsx", _word_document, "", "mismatch", ["ATT-002"]),
+    ("file.docx", lambda: _package({"note.txt": "Hi"}), "", "mismatch", ["ATT-002"]),
+    ("file.docx", lambda: _package({"word/document.xml": "hi"}), "", "review_required", []),
+    ("file.zip", lambda: _package({"note.txt": "Hi"}), "", "ok", []),
+    ("file.docx", _word_document, "", "ok", []),
+    ("file.xlsx", _xlsx, "", "ok", []),
+    ("file.pdf", _make_simple_pdf, "", "ok", []),
+])
+def test_m3_actual_attachment_proof(tmp_path, filename, content, error, outcome, codes):
+    import hashlib
+    import json
+    from app.pdf_service import process_attachment
+    db = _setup_db(tmp_path)
+    doc_id = _seed_document(db)
+    url = "https://example.test/" + filename
+    scope = _scan_scope(db, doc_id, url)
+    payload = content() if callable(content) else content
+    result = process_attachment(db, **scope, document_id=doc_id, url=url, filename=filename,
+                                expected_kind="", payload=payload, fetch_error=error)
+    assert result.status == outcome
+    with db.connect() as conn:
+        record = conn.execute("SELECT * FROM attachment_records").fetchone()
+        check = conn.execute("SELECT * FROM m3_scoped_checks").fetchone()
+        findings = list(conn.execute("SELECT * FROM rule_findings"))
+    assert check["object_key"] == f"att:{result.attachment_id}"
+    assert check["status"] == outcome
+    assert record["status"] == ("pending" if outcome == "review_required" else outcome)
+    assert check["content_hash"] == (hashlib.sha256(payload).hexdigest() if payload is not None else "")
+    assert json.loads(check["rule_codes_json"]) == (["ATT-001", "ATT-002"] if outcome == "ok" else [])
+    assert [f["rule_code"] for f in findings] == codes
+    assert all(f["machine_status"] == "suspected" and not f["allow_customer_output"] for f in findings)
+    assert db.get_job(scope["job_id"])["formal_finding_count"] == 0
+
+
+@pytest.mark.parametrize("mode", ["disabled", "unavailable", "success", "partial"])
+def test_raster_pdf_not_blank_and_ocr_is_review_evidence(tmp_path, monkeypatch, mode):
+    from pypdf import PdfWriter
+    from app import ocr
+    from app.pdf import detect_pdf_integrity
+    from app.pdf_service import process_document_pdf
+
+    payload = _scan_image_pdf()
+    if mode in {"success", "partial"}:
+        writer = PdfWriter()
+        writer.append(io.BytesIO(_make_simple_pdf(title="Cover")))
+        writer.append(io.BytesIO(payload))
+        if mode == "partial":
+            writer.append(io.BytesIO(payload))
+        out = io.BytesIO()
+        writer.write(out)
+        payload = out.getvalue()
+
+        # Stub only the local OCR engine; PDF construction, rasterisation,
+        # extraction, scoped persistence and per-page handling remain real.
+        monkeypatch.setattr(ocr, "tesseract_available", lambda: True)
+        reads = iter([("cover", 80), ("notice", 95), ("", 0)])
+        monkeypatch.setattr(ocr, "ocr_image_bytes", lambda png: next(reads))
+    else:
+        monkeypatch.setattr(ocr, "tesseract_available", lambda: False)
+    assert detect_pdf_integrity(payload) == "needs_ocr"
+    db = _setup_db(tmp_path)
+    doc_id = _seed_document(db)
+    result = process_document_pdf(db, document_id=doc_id, pdf_payload=payload,
+                                  **_scan_scope(db, doc_id), run_ocr=mode != "disabled")
+    assert result.pdf_status == "review_required" and result.rule_codes == []
+    assert result.ocr_status == {"disabled": "skipped", "unavailable": "failed",
+                                 "success": "ok", "partial": "failed"}[mode]
+    if mode == "unavailable":
+        assert result.error == "tesseract_not_installed"
+    with db.connect() as conn:
+        row = conn.execute("SELECT * FROM policy_documents").fetchone()
+        pages = conn.execute("SELECT * FROM pdf_extractions ORDER BY page_number").fetchall()
+        proof = conn.execute("SELECT * FROM m3_scoped_checks").fetchone()
+        assert not conn.execute("SELECT * FROM rule_findings").fetchall()
+    assert row["pdf_status"] == "pending" and row["ocr_status"] == result.ocr_status
+    assert proof["status"] == "review_required" and proof["rule_codes_json"] == "[]"
+    if mode in {"success", "partial"}:
+        assert pages[0]["source_type"] == "text_layer" and "Cover" in pages[0]["text"]
+        assert pages[1]["source_type"] == "ocr" and pages[1]["text"] == "notice"
+        assert pages[1]["char_count"] == 6 and pages[1]["confidence"] == pytest.approx(0.95)
+        assert row["ocr_text"] == "notice" and "notice" in row["pdf_text"]
+        if mode == "partial":
+            assert pages[2]["source_type"] == "empty" and not pages[2]["text"]
+
+
+def test_zero_pages_is_not_a_scanned_image(tmp_path):
+    from pypdf import PdfWriter
+    from app.pdf import detect_pdf_integrity
+    from app.pdf_service import process_document_pdf
+    out = io.BytesIO()
+    PdfWriter().write(out)
+    assert detect_pdf_integrity(out.getvalue()) == "zero_pages"
+    db = _setup_db(tmp_path)
+    doc = _seed_document(db)
+    result = process_document_pdf(db, document_id=doc, pdf_payload=out.getvalue(), **_scan_scope(db, doc))
+    assert result.rule_codes == ["PDF-003"] and result.error == "zero_pages"

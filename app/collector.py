@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 import httpx
 from playwright.async_api import Browser, BrowserContext, Page, TimeoutError as PlaywrightTimeout
 
+from app import regional_content
 from app.config import DISTRICT_SITE_IDS, TARGET_URL
 from app.domain import CooldownPause, ItemReviewRequired, PolicyListItem, PolicyRecord, RelatedLink, SafetyPause
 from app.rules import extract_authored_date, extract_declared_document_numbers
@@ -80,6 +81,17 @@ VISIBLE_LINKS_JS = """els => els.map((el, index) => {
         visible: style.display !== 'none' && style.visibility !== 'hidden' && rects.length > 0,
     };
 }).filter(x => x.visible && (x.href || x.text || x.context))"""
+
+
+# Only used by collectors which explicitly opt into scoped verification. Keep the
+# paragraph prefix (e.g. 政策原文：) separate from adjacent links and page headings.
+SCOPED_LINKS_JS = """els => (""" + VISIBLE_LINKS_JS + """)(els).map(item => {
+    const a = els[item.index];
+    const prefix = a.previousSibling;
+    const label = prefix && prefix.nodeType === 3 ? prefix.textContent.trim().slice(-24) : '';
+    item.context = label || item.context;
+    return item;
+})"""
 
 
 def comparable_title(value: str) -> str:
@@ -292,6 +304,8 @@ class BrowserCollector:
             source_page = await self.context.new_page()
             try:
                 await self.safe_goto(source_page, related.source_page_url)
+                if self._detail_link_scopes():
+                    return await self._check_scoped_detail_link(source_page, related)
                 candidates = source_page.locator(RELATED_CLICK_SELECTOR)
                 locator = (
                     candidates.nth(related.element_index)
@@ -336,7 +350,7 @@ class BrowserCollector:
         finally:
             await page.close()
 
-    async def _check_browser_attachment(self, kind: str, url: str) -> dict:
+    async def _check_browser_attachment(self, kind: str, url: str, related: RelatedLink | None = None) -> dict:
         assert self.context
         self.ensure_allowed(url)
         await self.safety.before_request()
@@ -370,6 +384,10 @@ class BrowserCollector:
             empty = content_length == "0" or payload_error == "empty_file"
             review_required = status in {403, 429} or payload_error == "attachment_type_mismatch"
             ok = status in {200, 206} and not payload_error
+            if ok and related and self._detail_link_scopes():
+                regional_content.capture_attachment(
+                    related, payload, status=status, headers=response.headers, url=response.url,
+                )
             return {
                 "kind": kind,
                 "url": url,
@@ -427,6 +445,13 @@ class BrowserCollector:
             related,
         )
 
+    def _detail_link_scopes(self) -> dict[str, str]:
+        """A nonempty map opts in: extraction, precheck and reopened pages use identical scopes."""
+        return {}
+
+    def _classify_scoped_link(self, source_area: str, label: str, context: str, url: str) -> str:
+        return classify_related_link(f"{context} {label}", url)
+
     async def _extract_visible_links_from_locator(
         self,
         container,
@@ -436,8 +461,13 @@ class BrowserCollector:
         allowed_kinds: set[str] | None = None,
     ) -> list[RelatedLink]:
         try:
-            anchors = await container.locator(RELATED_CLICK_SELECTOR).evaluate_all(VISIBLE_LINKS_JS)
-        except Exception:
+            scoped = bool(self._detail_link_scopes())
+            anchors = await container.locator(RELATED_CLICK_SELECTOR).evaluate_all(
+                SCOPED_LINKS_JS if scoped else VISIBLE_LINKS_JS
+            )
+        except Exception as exc:
+            if scoped:
+                raise ItemReviewRequired(f"{source_area}关联链接提取失败，需复核", "detail_links") from exc
             return []
         links: list[RelatedLink] = []
         for anchor in anchors:
@@ -445,7 +475,10 @@ class BrowserCollector:
             href = urljoin(source_page_url, raw_href) if raw_href else ""
             label = str(anchor.get("text") or "").strip()
             context = str(anchor.get("context") or "").strip()
-            kind = classify_related_link(f"{context} {label}".strip(), href)
+            kind = (
+                self._classify_scoped_link(source_area, label, context, href)
+                if scoped else classify_related_link(f"{context} {label}".strip(), href)
+            )
             if not kind or (allowed_kinds and kind not in allowed_kinds) or (href and href == source_page_url):
                 continue
             links.append(
@@ -650,6 +683,8 @@ class BrowserCollector:
         status_code = self._status_from_responses(responses, related.url, page.url)
         business_error = any(marker in body_text for marker in ("页面不存在", "内容不存在", "访问出错", "系统错误"))
         risk_page = status_code in {403, 429} or any(marker in body_text for marker in RISK_TEXT)
+        if self._detail_link_scopes() and (status_code in {401, 493} or "JFE Forbidden" in body_text[:500]):
+            risk_page = True
         empty = not body_text and related.kind != "附件"
         if risk_page:
             result = "review_required"
@@ -666,9 +701,14 @@ class BrowserCollector:
         else:
             result = "ok"
             error_type = ""
+        if result == "ok" and self._detail_link_scopes():
+            proof = await self._capture_scoped_response(related, responses, page)
+        else:
+            proof = {}
         return (
             self._with_link_metadata(
                 {
+                    **proof,
                     "kind": related.kind,
                     "url": related.url or page.url,
                     "final_url": page.url,
@@ -683,12 +723,37 @@ class BrowserCollector:
             body_text,
         )
 
+    @staticmethod
+    async def _capture_scoped_response(related: RelatedLink, responses: list, page=None) -> dict:
+        # Optional evidence failure never turns an accessible link into a broken one.
+        try:
+            size = await asyncio.wait_for(
+                regional_content.capture_response(related, responses, page), timeout=4,
+            )
+            if related.kind == "附件" and size:
+                return {"evidence": f"download_size={size}"}
+        except SafetyPause:
+            raise
+        except Exception:
+            regional_content.reset_capture(related)
+        return {}
+
     async def _classify_download(self, download, related: RelatedLink) -> dict[str, Any]:
         failure = await download.failure()
         path = await download.path()
         file_path = Path(path) if path else None
         size = file_path.stat().st_size if file_path else 0
-        payload = file_path.read_bytes()[:65536] if file_path and size else b""
+        scoped = bool(self._detail_link_scopes()) and related.kind == "附件"
+        limit = regional_content.MAX_ATTACHMENT if scoped and size <= regional_content.MAX_ATTACHMENT else 65536
+        payload = b""
+        if file_path and size:
+            with file_path.open("rb") as stream:
+                payload = stream.read(limit)
+        if scoped and not failure and len(payload) == size:
+            regional_content.capture_attachment(
+                related, payload, status=None, headers={}, url=download.url, downloaded=True,
+            )
+        payload = payload[:65536]
         payload_error, evidence = attachment_payload_error(download.url or related.url, "", payload)
         mismatch = payload_error == "attachment_type_mismatch"
         ok = not failure and not payload_error
@@ -836,6 +901,8 @@ class BrowserCollector:
                     },
                     related,
                 )
+                if self._detail_link_scopes() and result["result"] == "ok" and related.kind == "附件":
+                    result.update(await self._capture_scoped_response(related, responses))
                 self.safety.after_request(status_code, "", enforce_risk=False)
                 return result
 
@@ -843,9 +910,9 @@ class BrowserCollector:
             # 点击没接到响应 ≠ 附件打不开：实测普陀重开详情后这类记录里，独立请求取全是
             # 200/206 带真实字节。先用浏览器自身的请求上下文直接取一次拿 HTTP 证据。
             probed = None
-            if related.url:
+            if related.url and (related.kind == "附件" or not self._detail_link_scopes()):
                 with suppress(Exception):
-                    probed = await self._check_browser_attachment(related.kind, related.url)
+                    probed = await self._check_browser_attachment(related.kind, related.url, related)
             return self._finalize_click_probe(related, probed)
         except (PlaywrightTimeout, asyncio.TimeoutError, httpx.TimeoutException) as exc:
             blocked_result = finish_navigation_failure()
@@ -1164,7 +1231,94 @@ class BrowserCollector:
                     self._add_related_link(links, related)
         return links
 
+    @staticmethod
+    def _same_link_target(actual: str, expected: str) -> bool:
+        # A fragment is client-side. Keep the entire query and path; a different
+        # document on the same site must never be accepted as the requested file.
+        real = actual.partition("#")[0]
+        want = expected.partition("#")[0]
+        return bool(real and (real == want or (want.startswith("http://") and real == "https://" + want[7:])))
+
+    async def _check_scoped_detail_link(self, page: Page, related: RelatedLink) -> dict[str, Any]:
+        """Never use an index relative to a sub-container against the entire page."""
+        def review(code: str, reason: str) -> dict:
+            return self._link_error_result(related, code, reason, result="review_required")
+
+        regional_content.reset_capture(related)
+        scope = self._detail_link_scopes().get(related.source_area)
+        if not scope or not self._same_link_target(page.url, related.source_page_url):
+            return review("source_scope_mismatch", "来源页或区域已变化，未点击")
+        if not related.visible or not related.url or not related.url.lower().startswith(("https://", "http://")):
+            return review("unverified_target", "未找到可核验的目标地址，未点击")
+        try:
+            candidates = page.locator(scope).locator(RELATED_CLICK_SELECTOR)
+            anchors = await candidates.evaluate_all(SCOPED_LINKS_JS)
+
+            def matches(row: dict) -> bool:
+                label = row.get("text") or row.get("context") or related.kind
+                return (self._same_link_target(row.get("href") or "", related.url)
+                        and comparable_title(label) == comparable_title(related.link_text))
+
+            hits = [row["index"] for row in anchors if matches(row)]
+            if len(hits) != 1 or related.element_index not in (-1, hits[0]):
+                return review("ambiguous_target", "区域内控件位置、名称与地址未唯一对应，未点击")
+            # Pin the verified element. A live nth() locator can re-resolve to
+            # another node after rendering, even between scrolling and clicking.
+            handle = await candidates.nth(hits[0]).element_handle(timeout=2000)
+            if not handle:
+                return review("target_changed", "原控件已消失，未点击")
+            try:
+                current = await handle.evaluate("el => (" + SCOPED_LINKS_JS + ")([el])")
+                if not current or not matches(current[0]):
+                    return review("target_changed", "原控件已改变，未点击")
+                result = await self._check_related_click(page, handle, related)
+            finally:
+                with suppress(Exception):
+                    await handle.dispose()
+        except SafetyPause:
+            raise
+        except Exception as exc:
+            return review("target_check_error", f"关联目标未核实：{type(exc).__name__}")
+        if result.get("result") == "error":
+            # Failure to validate a destination (including DNS) is not proof
+            # of a broken attachment and must not enter the confirmed export.
+            result.update(result="review_required", review_status="manual_review")
+        if result.get("result") not in {"ok", "broken"}:
+            return result
+        final = result.get("final_url") or ""
+        status = result.get("status_code")
+        reason = ""
+        if not self._same_link_target(final, related.url):
+            reason = "响应落点与已定位地址不符"
+        elif status in {401, 403, 429, 493} or (isinstance(status, int) and status >= 500):
+            reason = "目标访问受限或暂不可用"
+        elif result["result"] == "ok":
+            if related.kind == "附件":
+                if not str(result.get("evidence") or "").startswith("download_size="):
+                    reason = "仅定位到附件，未取得可校验的文件字节"
+                else:
+                    result["evidence"] += "；本项仅核验文件响应，未据此判断正文"
+            elif not isinstance(status, int) or not 200 <= status < 300 or not any(
+                self._same_link_target(url, related.url) for url in result.get("redirect_chain", [])
+            ):
+                reason = "未取得目标地址的成功响应"
+            elif comparable_title(result.get("page_title") or "") in {"首页", "网站首页"}:
+                reason = "目标疑似导航页"
+            else:
+                result["evidence"] = "本项仅核验链接可达，未据此判断目标正文及反向关联"
+        elif status is None:
+            reason = "缺少目标响应证据"
+        if reason:
+            result.update(result="review_required", error_type="unverified_target",
+                          review_status="manual_review", evidence=reason)
+        return result
+
     async def _precheck_detail_links(self, page: Page, links: list[RelatedLink]) -> None:
+        if self._detail_link_scopes():
+            for related in links:
+                if related.check_result is None:
+                    related.check_result = await self._check_scoped_detail_link(page, related)
+            return
         for source_area, selector in DETAIL_LINK_AREA_SELECTORS:
             area_links = [link for link in links if link.source_area == source_area]
             if not area_links:

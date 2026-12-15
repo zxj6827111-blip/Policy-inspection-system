@@ -4,29 +4,54 @@ from __future__ import annotations
 
 from typing import Any
 
-# 跨任务视图（全局问题清单、总览计数）必须按 (文档,规则) 只留最新一条：
-# is_current 的语义是"该任务内未被后续覆盖"，同一缺陷被多个任务重复命中时每个任务都留一条
-# current，按任务导出要保留各自的历史，但全局视图直接累加就会把同一个问题数成好几份。
-# 别名必须是 f，因为片段里要用 f.document_id / f.rule_code 关联外层。
-LATEST_PER_DOCUMENT_RULE = """
-    f.id = (SELECT f2.id FROM rule_findings f2
-            WHERE f2.document_id = f.document_id AND f2.rule_code = f.rule_code
-              AND COALESCE(f2.is_current, 1) = 1
-            ORDER BY COALESCE(f2.created_at, '') DESC, f2.id DESC LIMIT 1)
+from app.signed_rectification import UNSIGNED_SPECIALIST_SQL
+
+
+def effective_finding_sql(alias: str = "f") -> str:
+    """Internal SQL aliases only. NULL is a legacy default, never coerce zero to one."""
+    return (
+        f"(COALESCE({alias}.is_current,1)=1 AND {alias}.superseded_by IS NULL "
+        f"AND {alias}.superseded_at IS NULL AND EXISTS (SELECT 1 FROM scan_jobs eligible "
+        f"WHERE eligible.id={alias}.job_id AND eligible.deleted_at IS NULL))"
+    )
+
+
+def is_effective_finding(row: dict[str, Any]) -> bool:
+    if not isinstance(row, dict):
+        row = dict(row)
+    current = row.get("is_current")
+    return (
+        (current is None or current in (1, "1"))
+        and row.get("superseded_by") is None
+        and row.get("superseded_at") is None
+        and row.get("deleted_at") is None
+    )
+
+
+EFFECTIVE_FINDING_SQL = effective_finding_sql()
+
+
+def finding_key_sql(alias: str) -> str:
+    return f"COALESCE(NULLIF({alias}.stable_key,''),{alias}.document_id||':'||{alias}.rule_code)"
+
+
+# Job-specific history is preserved. Global scope picks the newest *eligible*
+# object, not simply the newest rule (two attachments may hit one rule).
+LATEST_PER_DOCUMENT_RULE = f"""
+    {EFFECTIVE_FINDING_SQL} AND f.id = (
+        SELECT f2.id FROM rule_findings f2
+        WHERE f2.document_id=f.document_id AND f2.rule_code=f.rule_code
+          AND {finding_key_sql('f2')}={finding_key_sql('f')}
+          AND {effective_finding_sql('f2')}
+        ORDER BY f2.job_id DESC, f2.id DESC LIMIT 1)
 """
 
-# 增量复查写的 kind='closed' 记录代表「更晚一轮真开过详情、按同样口径评估后没再命中」。
-# 全局台账必须认这个结论，否则站点后来改了、或旧版解析器误报过的行，会永远挂在待整改里。
-# 若更晚一轮又重新命中，会留下一条比这条销号更新的问题行，这时不能再剔。别名同样必须是 f。
-RECTIFIED_BY_LATER_SCAN = """
+RECTIFIED_BY_LATER_SCAN = f"""
     NOT EXISTS (
-        SELECT 1 FROM finding_transitions t
-        WHERE t.document_id = f.document_id AND t.rule_code = f.rule_code
-          AND t.kind = 'closed' AND t.job_id > f.job_id
-          AND NOT EXISTS (SELECT 1 FROM rule_findings g
-                          WHERE g.document_id = f.document_id AND g.rule_code = f.rule_code
-                            AND COALESCE(g.is_current, 1) = 1 AND g.job_id > t.job_id)
-    )
+        SELECT 1 FROM effective_finding_closures t
+        WHERE t.document_id=f.document_id AND t.rule_code=f.rule_code
+          AND t.stable_key={finding_key_sql('f')} AND t.job_id>f.job_id
+    ) AND {UNSIGNED_SPECIALIST_SQL}
 """
 
 OPEN_PROBLEM_RULE = f"{LATEST_PER_DOCUMENT_RULE} AND {RECTIFIED_BY_LATER_SCAN}"

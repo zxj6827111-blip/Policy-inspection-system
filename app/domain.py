@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date
 from enum import StrEnum
 
@@ -87,6 +87,19 @@ class PolicyRecord:
     disclosure_attribute: str = ""
     header_detected: bool = False
     missing_metadata_fields: list[str] = field(default_factory=list)
+    # 原始来源各自存档，不以列表的值填补详情页，不把时效说明当成法律结论。
+    effectiveness: str = ""
+    listed_effectiveness: str = ""
+    listed_document_number: str = ""
+    listed_issue_date: str = ""
+
+    def snapshot_payload(self) -> dict:
+        """New optional evidence must not change the hash of untouched pre-upgrade records."""
+        data = asdict(self)
+        for key in ("effectiveness", "listed_effectiveness", "listed_document_number", "listed_issue_date"):
+            if not data[key]:
+                data.pop(key)
+        return data
 
 
 @dataclass
@@ -95,6 +108,8 @@ class DetailInspection:
     header_detected: bool
     missing_fields: list[str] = field(default_factory=list)
     invalid_fields: list[str] = field(default_factory=list)
+    # Preserve scoped links even if the article cannot be evaluated as an original policy.
+    review_reason: str = ""
 
 
 @dataclass
