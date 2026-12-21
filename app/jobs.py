@@ -464,6 +464,23 @@ class JobManager:
                     coverage_status="partial",
                 )
                 self.db.add_job_event(int(row["id"]), "pause_reclassified", "旧任务的数据校验暂停已清除无效冷却")
+        # 旧版冷却停摆把 cooldown_until 清空却仍保留 status=cooling；这种任务既不会被
+        # resume_due_jobs 唤醒，又会被 active_job_for 当成进行中，永久占住站点调度位。
+        with self.db.connect() as conn:
+            stranded_cooling = conn.execute(
+                """SELECT id,pause_reason FROM scan_jobs
+                WHERE deleted_at IS NULL AND status='cooling' AND cooldown_until IS NULL"""
+            ).fetchall()
+        for row in stranded_cooling:
+            self.db.update_job(
+                int(row["id"]), status=JobStatus.PAUSED, cooldown_until=None,
+                coverage_status="partial", completion_kind="safety_pause",
+            )
+            self.db.add_job_event(
+                int(row["id"]), "cooldown_recovered",
+                f"冷却时间缺失，已从冷却中转为等待处理：{row['pause_reason']}",
+            )
+            self._update_schedule_after_job(int(row["id"]), JobStatus.PAUSED)
         legacy_title_message = "列表页面标题与公开接口不一致，采集器需要更新"
         with self.db.connect() as conn:
             old_title_rows = conn.execute(
@@ -753,12 +770,18 @@ class JobManager:
         self.db.add_job_event(
             job_id, "cooling", reason, current.get("current_url", ""), examined_count=examined,
         )
-        self._update_schedule_after_job(job_id, JobStatus.COOLING)
         if self._cooldown_is_stalled(job_id, reason, examined):
             # 同一个原因、同一条进度上第二次冷却：这不是风控退避，是死循环，交给人。
-            self.db.update_job(job_id, cooldown_until=None)
+            # 必须从 cooling 转成 paused，否则 active_job_for 会把该站点永久视为进行中，
+            # 连续调度再也不会给站点排新任务。
+            self.db.update_job(
+                job_id, status=JobStatus.PAUSED, cooldown_until=None,
+                coverage_status="partial", completion_kind="safety_pause",
+            )
             self.db.add_job_event(job_id, "cooldown_stalled", reason)
+            self._update_schedule_after_job(job_id, JobStatus.PAUSED)
             return
+        self._update_schedule_after_job(job_id, JobStatus.COOLING)
         self._tasks[job_id] = asyncio.create_task(self._resume_after_cooldown(job_id, cooldown))
 
     def _cooldown_is_stalled(self, job_id: int, reason: str, examined: int) -> bool:

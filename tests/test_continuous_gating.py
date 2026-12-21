@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -154,6 +155,37 @@ def test_completed_job_resets_failure_counter(gating_runtime):
     row = manager.repo.get_schedule("municipal_putuo")
     assert int(row["consecutive_failures"]) == 0
     assert datetime.fromisoformat(row["next_incremental_at"]) > datetime.now(timezone.utc) + timedelta(hours=5)
+
+
+@pytest.mark.asyncio
+async def test_stalled_cooldown_releases_site_and_applies_schedule_backoff(gating_runtime):
+    manager, db = gating_runtime
+    labels = [t.label for t in targets_for_site("municipal_putuo")]
+    job_id = db.create_job(labels, "incremental", {}, 0, None)
+    manager.repo.get_or_create_schedule("municipal_putuo", labels)
+    manager.repo.update_schedule("municipal_putuo", last_job_id=job_id, consecutive_failures=0)
+    db.update_job(job_id, status="running")
+
+    await manager._enter_cooldown(job_id, "目标站返回风控状态码 403", 1800)
+    assert db.get_job(job_id)["status"] == "cooling"
+    task = manager._tasks.pop(job_id, None)
+    if task:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    db.update_job(job_id, status="running", cooldown_until=None)
+    await manager._enter_cooldown(job_id, "目标站返回风控状态码 403", 1800)
+
+    job = db.get_job(job_id)
+    assert job["status"] == "paused"
+    assert job["cooldown_until"] is None
+    assert manager.active_job_for(labels) is None
+    row = manager.repo.get_schedule("municipal_putuo")
+    assert int(row["consecutive_failures"]) == 1
+    assert datetime.fromisoformat(row["next_incremental_at"]) > (
+        datetime.now(timezone.utc) + timedelta(minutes=14)
+    )
 
 
 def test_active_job_prefers_running_over_newer_pending(gating_runtime):

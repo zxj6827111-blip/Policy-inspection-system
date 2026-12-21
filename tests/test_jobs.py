@@ -1025,13 +1025,38 @@ async def test_repeated_cooldown_at_same_progress_stops_auto_resuming(tmp_path, 
     await wait_job(manager, job_id)
 
     job = db.get_job(job_id)
-    assert job["status"] == "cooling"
+    assert job["status"] == "paused", "同因同进度第二次冷却应转为等待处理，不能卡在 cooling"
     assert job["cooldown_until"] is None, "同因同进度第二次冷却不该再自动续跑"
+    assert manager.active_job_for(["普陀区"]) is None
     with db.connect() as conn:
         stalled = conn.execute(
             "SELECT COUNT(*) FROM job_events WHERE job_id=? AND event_type='cooldown_stalled'", (job_id,),
         ).fetchone()[0]
     assert stalled == 1
+
+
+def test_recover_interrupted_converts_cooling_without_deadline_to_paused(tmp_path):
+    """历史 cooldown_stalled 任务停在 cooling+NULL 时，重启后应恢复为可处理状态。"""
+    db = Database(tmp_path / "cooling-recover.db")
+    db.initialize()
+    job_id = db.create_job(["普陀区"], "incremental", {}, 0)
+    db.update_job(
+        job_id, status="cooling", cooldown_until=None, pause_reason="目标站返回风控状态码 403",
+        completion_kind="safety_pause", coverage_status="partial",
+    )
+    manager = JobManager(db)
+
+    manager.recover_interrupted()
+
+    job = db.get_job(job_id)
+    assert job["status"] == "paused"
+    assert job["cooldown_until"] is None
+    assert manager.active_job_for(["普陀区"]) is None
+    with db.connect() as conn:
+        recovered = conn.execute(
+            "SELECT COUNT(*) FROM job_events WHERE job_id=? AND event_type='cooldown_recovered'", (job_id,),
+        ).fetchone()[0]
+    assert recovered == 1
 
 
 @pytest.mark.asyncio
