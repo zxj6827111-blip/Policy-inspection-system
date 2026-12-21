@@ -153,9 +153,11 @@ CREATE TABLE IF NOT EXISTS regional_selections (
     page_number INTEGER NOT NULL, item_index INTEGER NOT NULL,
     list_digest TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL, selected_at TEXT NOT NULL,
     document_id INTEGER, snapshot_hash TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY(job_id,target_key,identity),
-    UNIQUE(job_id,target_key,page_number,item_index)
+    PRIMARY KEY(job_id,target_key,identity)
 );
+
+CREATE INDEX IF NOT EXISTS idx_regional_selections_position
+ON regional_selections(job_id,target_key,page_number,item_index);
 
 CREATE TABLE IF NOT EXISTS regional_link_receipts (
     job_id INTEGER NOT NULL REFERENCES scan_jobs(id) ON DELETE CASCADE,
@@ -303,6 +305,7 @@ CREATE TABLE IF NOT EXISTS generation_items (
     listed_date TEXT,
     doc_flag TEXT NOT NULL DEFAULT '',
     content_fingerprint TEXT NOT NULL DEFAULT '',
+    channel_id TEXT NOT NULL DEFAULT '',
     page_number INTEGER NOT NULL DEFAULT 1,
     item_index INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending',
@@ -405,6 +408,8 @@ class Database:
             apply_trust_r1(conn)
             from app.migrations.city_recon import migrate
             migrate(conn)
+            from app.migrations.regional_selection_identity import migrate as migrate_regional_selections
+            migrate_regional_selections(conn)
 
     @staticmethod
     def _migrate_rectify_ledger(conn: sqlite3.Connection) -> None:
@@ -459,6 +464,9 @@ class Database:
             },
             "continuous_schedules": {
                 "consecutive_failures": "INTEGER NOT NULL DEFAULT 0",
+            },
+            "generation_items": {
+                "channel_id": "TEXT NOT NULL DEFAULT ''",
             },
         }
         for table, columns in additions.items():
@@ -528,7 +536,7 @@ class Database:
                 target_key TEXT NOT NULL, stable_id TEXT NOT NULL, api_record_id TEXT NOT NULL DEFAULT '',
                 title TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', listed_date TEXT,
                 doc_flag TEXT NOT NULL DEFAULT '', content_fingerprint TEXT NOT NULL DEFAULT '',
-                page_number INTEGER NOT NULL DEFAULT 1, item_index INTEGER NOT NULL DEFAULT 0,
+                channel_id TEXT NOT NULL DEFAULT '', page_number INTEGER NOT NULL DEFAULT 1, item_index INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'pending', detail_status TEXT NOT NULL DEFAULT '',
                 document_id INTEGER, attempt_count INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '',
                 first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, completed_at TEXT,

@@ -476,3 +476,50 @@ async def test_szfwj_publication_date_requires_explicit_evidence(published):
     inspection = await collector._parse_szfwj_detail(page, "后备标题")
     assert inspection.record.published_date == (date(2026, 7, 6) if published else None)
     assert inspection.record.authored_date == date(2026, 7, 1)
+
+
+class FakeListResponse:
+    def __init__(self, body):
+        self.status = 200
+        self._body = body
+
+    async def body(self):
+        return self._body
+
+    async def dispose(self):
+        return None
+
+
+class FakeListRequest:
+    def __init__(self, body):
+        self._body = body
+
+    async def get(self, *_args, **_kwargs):
+        return FakeListResponse(self._body)
+
+
+class FakeListSafety:
+    async def before_request(self):
+        return None
+
+    def after_request(self, *_args, **_kwargs):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_suqian_snapshot_list_page_and_head_window():
+    import json
+
+    records = [
+        sample_record(MANUSCRIPT_METADATA_ID=f"m{i}", URL=f"202607/m{i}.shtml")
+        for i in range(3)
+    ]
+    body = ("handleZcsdList(" + json.dumps(records, ensure_ascii=False) + ")").encode()
+    collector = SuqianCollector(None, FakeListSafety(), SCAN_TARGETS["suqian_zcwj"])
+    collector.context = type("Context", (), {"request": FakeListRequest(body)})()
+    items = await collector.fetch_list_page(1)
+    assert [item.item_index for item in items] == [0, 1, 2]
+    assert [item.stable_id for item in items] == [f"suqian_zcwj|id:m{i}" for i in range(3)]
+    assert await collector.fetch_list_page(2) == []
+    assert collector._declared_total_pages == 1
+    assert len(await collector.discover_head_pages(2)) == 3

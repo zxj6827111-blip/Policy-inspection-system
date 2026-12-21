@@ -977,12 +977,13 @@ class Repository:
                     new_status = "pending"
                 conn.execute(
                     """UPDATE generation_items SET title=?,url=?,listed_date=?,doc_flag=?,content_fingerprint=?,
-                    page_number=?,item_index=?,api_record_id=?,last_seen_at=?,status=?,
+                    channel_id=?,page_number=?,item_index=?,api_record_id=?,last_seen_at=?,status=?,
                     last_error=CASE WHEN ?='pending' AND status IN ('completed','reused') THEN '' ELSE last_error END
                     WHERE id=?""",
                     (
                         item.title, item.url, listed, item.doc_flag or "", item.content_fingerprint or "",
-                        item.page_number, item.item_index, item.api_record_id or "", now, new_status,
+                        item.source_channel_id or "", item.page_number, item.item_index,
+                        item.api_record_id or "", now, new_status,
                         new_status, int(existing["id"]),
                     ),
                 )
@@ -992,12 +993,12 @@ class Repository:
             cur = conn.execute(
                 """INSERT INTO generation_items(
                     generation_id,job_id,target_key,stable_id,api_record_id,title,url,listed_date,doc_flag,
-                    content_fingerprint,page_number,item_index,status,first_seen_at,last_seen_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    content_fingerprint,channel_id,page_number,item_index,status,first_seen_at,last_seen_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     generation_id, job_id, item.source_key, stable, item.api_record_id or "",
                     item.title, item.url, listed, item.doc_flag or "", item.content_fingerprint or "",
-                    item.page_number, item.item_index, "pending", now, now,
+                    item.source_channel_id or "", item.page_number, item.item_index, "pending", now, now,
                 ),
             )
             return int(cur.lastrowid), True

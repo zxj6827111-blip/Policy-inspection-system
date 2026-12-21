@@ -418,6 +418,9 @@ def _site_status(site_key: str, jobs: list[dict] | None = None) -> dict:
     baseline = plan["baseline"]
     active = manager.active_job_for(labels, jobs)
     last_completed = manager.last_completed_for(labels, jobs)
+    blocked = ""
+    if latest and latest.get("status") in {"paused", "partial", "failed", "cooling", "stopped"}:
+        blocked = manager.resume_block_reason(latest)
     return {
         "key": site.key,
         "label": site.label,
@@ -431,6 +434,7 @@ def _site_status(site_key: str, jobs: list[dict] | None = None) -> dict:
         "target_labels": labels,
         "next_action": plan["action"],
         "next_mode": plan["mode"],
+        "resume_blocked_reason": blocked,
         "baseline_job_id": int(baseline["id"]) if baseline else None,
         "latest_job": latest,
         "active_job": active,

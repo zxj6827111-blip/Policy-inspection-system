@@ -214,7 +214,7 @@ class HuaianCollector(BrowserCollector):
             doc_flag="" if trusted else "external",
         )
 
-    async def _fetch_page(self, page_number: int) -> list[dict]:
+    async def _fetch_page(self, page_number: int, *, allow_total_change: bool = False) -> list[dict]:
         assert self.context
         self.ensure_allowed(HUAIAN_API_URL)
         await self.safety.before_request()
@@ -264,9 +264,11 @@ class HuaianCollector(BrowserCollector):
             if self._declared_total_count is None:
                 self._declared_total_count = total
             if total != self._declared_total_count:
-                raise SafetyPause(
-                    f"淮安市官网列表总量在扫描期间发生变化：{self._declared_total_count} -> {total}"
-                )
+                if not allow_total_change:
+                    raise SafetyPause(
+                        f"淮安市官网列表总量在扫描期间发生变化：{self._declared_total_count} -> {total}"
+                    )
+                self._declared_total_count = total
             if self._declared_total_count is not None and self._declared_total_count > 0:
                 declared_pages = ceil(self._declared_total_count / self.page_size)
                 if page_number <= declared_pages:
@@ -295,6 +297,27 @@ class HuaianCollector(BrowserCollector):
 
     async def estimated_total(self) -> int:
         return self._declared_total_count or 0
+
+    def observed_total_count(self) -> int | None:
+        return self._declared_total_count
+
+    @property
+    def _declared_total_pages(self) -> int:
+        if not self._declared_total_count:
+            return 0
+        return ceil(self._declared_total_count / self.page_size)
+
+    async def fetch_list_page(self, page_number: int) -> list[PolicyListItem]:
+        """供快照发现按页拉取；快照模式允许总量在扫描期间变化，按稳定身份幂等处理。"""
+        records = await self._fetch_page(page_number, allow_total_change=True)
+        return [self._item_from_record(record, page_number, index) for index, record in enumerate(records)]
+
+    async def discover_head_pages(self, max_pages: int = 2) -> list[PolicyListItem]:
+        found: list[PolicyListItem] = []
+        last_page = self._declared_total_pages or max_pages
+        for page_number in range(1, min(max(1, max_pages), last_page) + 1):
+            found.extend(await self.fetch_list_page(page_number))
+        return found
 
     async def iter_items(self, district: str, start_page: int = 1, start_item_index: int = -1):
         self._seen_identities = set()

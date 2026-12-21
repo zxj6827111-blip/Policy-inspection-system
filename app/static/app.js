@@ -251,6 +251,9 @@ function siteState(site) {
     if (job.status === 'cooling') return {code:'active', dot:'s-run', pill:['pill-run','❄ 安全冷却中'], sub:`#${job.id} 冷却中 · ${running}${lastScan}`};
     return {code:'active', dot:'s-run', pill:['pill-run','▶ 扫描中'], sub:`#${job.id} ${statusNames[job.status] || job.status} · ${running}${lastScan}`};
   }
+  if (site.resume_blocked_reason && job) {
+    return {code:'attention', blocked:true, dot:'s-warn', pill:['pill-warn','⚠ 需要重新全量'], sub:`⚠ #${job.id} ${statusNames[job.status] || job.status} · 只能另建批次${lastScan}`};
+  }
   if (site.next_action === 'resume' && job) {
     return {code:'attention', dot:'s-warn', pill:['pill-warn','⚠ 需要处理'], sub:`⚠ #${job.id} ${statusNames[job.status] || job.status} · 可恢复${lastScan}`};
   }
@@ -965,7 +968,7 @@ function renderOverview() {
         <span class="dot ${state.dot}"></span>
         <span class="ov-main"><strong><span class="ov-nm">${escapeHtml(names[site.key])}</span><span class="lv ${site.source_level === '区级' ? 'lv-district' : 'lv-city'}">${escapeHtml(siteLevelLabel(site))}</span></strong><small>${escapeHtml(state.sub)}</small></span>
         <span class="pill ${state.pill[0]}">${state.pill[1]}</span>
-        <span class="ov-act">${actions[state.code]}</span>
+        <span class="ov-act">${state.blocked ? '另建批次' : actions[state.code]}</span>
       </button>`);
   }
 
@@ -1049,6 +1052,16 @@ function heroConfig(site, state, job) {
     };
   }
   if (state.code === 'attention') {
+    if (state.blocked) {
+      return {
+        title: `任务 #${job.id} 不能继续恢复，只能另建批次`,
+        desc: `${site.resume_blocked_reason || '旧任务不能恢复'}。旧证据已保留，请重新执行一次完整全量扫描。`,
+        buttons: [{label: '重新全量扫描…', action: 'rebuild', primary: true}],
+        more: [
+          {label: '下载当前结果 Excel', href: `/api/jobs/${job.id}/export`},
+        ],
+      };
+    }
     return {
       title: `任务 #${job.id} 暂停等待处理`,
       desc: '确认下方原因后点击恢复，系统会重新检查并从断点继续，进度不丢失。',
@@ -1120,11 +1133,17 @@ function renderHero(site, state, job) {
   $('#onboarding-steps').hidden = !config.showSteps;
 }
 
-function renderCallout(job) {
+function renderCallout(job, site) {
   const callout = $('#site-callout');
   if (!job) { callout.hidden = true; return; }
   const message = job.pause_reason || job.last_error || '';
   const resumable = ['paused','partial','failed'].includes(job.status);
+  if (site && site.resume_blocked_reason && site.latest_job && job.id === site.latest_job.id) {
+    callout.hidden = false;
+    $('#callout-title').textContent = '为什么不能继续恢复？';
+    $('#callout-desc').textContent = `${site.resume_blocked_reason}${message ? `（原始信息：${message}）` : ''}`;
+    return;
+  }
   if (!message || !resumable) { callout.hidden = true; return; }
   callout.hidden = false;
   let title = '为什么暂停了？';
@@ -1360,7 +1379,7 @@ function renderSitePage() {
   if (overrideJobId && job) subParts.push(`正在查看历史任务 #${job.id}（点击侧栏站点名可回到最新状态）`);
   $('#site-subline').textContent = subParts.join(' · ');
   renderHero(site, state, job);
-  renderCallout(job);
+  renderCallout(job, site);
   renderProgress(job);
   renderStats(site, job);
   renderTech(job);

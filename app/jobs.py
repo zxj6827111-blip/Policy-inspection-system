@@ -26,6 +26,7 @@ from app.domain import (
 from app.jiangsu_policy import secondary_role, body_kind, inspection_date
 from app import regional_coverage as coverage
 from app.putuo_collector import PUTUO_QUERY_CONTRACT, PutuoDistrictCollector
+from app.regional_coverage import REGIONAL_QUERY_CONTRACT
 from app.repository import PAGE_LINK_CHECK_VERSION, Repository, refresh_job_counts
 from app.rules import EvaluatedFindings, WorkdayCalendar, evaluate_record
 from app.safety import SafetyController
@@ -107,20 +108,40 @@ class JobManager:
                 continue
         return False
 
+    @staticmethod
+    def _targets_include_regional(districts: list[str]) -> bool:
+        for value in districts:
+            try:
+                if resolve_target(value).collector_type in {"huaian", "suqian"}:
+                    return True
+            except ValueError:
+                continue
+        return False
+
     @classmethod
     def _safety_payload(cls, districts: list[str], safety: dict | None = None) -> dict:
         payload = dict(safety or asdict(SafetyConfig()))
         if cls._targets_include_putuo(districts):
             payload["query_contract"] = PUTUO_QUERY_CONTRACT
+        if cls._targets_include_regional(districts):
+            payload["regional_query_contract"] = REGIONAL_QUERY_CONTRACT
         return payload
 
     @classmethod
-    def _job_query_contract(cls, job: dict) -> str:
+    def _job_safety(cls, job: dict) -> dict:
         try:
-            safety = json.loads(job.get("safety_json") or "{}")
+            value = json.loads(job.get("safety_json") or "{}")
         except (TypeError, json.JSONDecodeError):
-            safety = {}
-        return str(safety.get("query_contract") or "")
+            value = {}
+        return value if isinstance(value, dict) else {}
+
+    @classmethod
+    def _job_query_contract(cls, job: dict) -> str:
+        return str(cls._job_safety(job).get("query_contract") or "")
+
+    @classmethod
+    def _job_regional_contract(cls, job: dict) -> str:
+        return str(cls._job_safety(job).get("regional_query_contract") or "")
 
     @classmethod
     def _assert_putuo_query_contract(cls, job: dict, *, action: str) -> None:
@@ -133,6 +154,48 @@ class JobManager:
                 f"旧普陀区任务的列表查询契约已失效（当前需要 {PUTUO_QUERY_CONTRACT}），"
                 f"不能{action}。请通过“完整全量重建”创建新任务，勿恢复修复前的 paused/partial 任务"
             )
+
+    @classmethod
+    def _assert_regional_query_contract(cls, job: dict, *, action: str) -> None:
+        districts = cls._job_sources(job)
+        if not cls._targets_include_regional(districts):
+            return
+        contract = cls._job_regional_contract(job)
+        if contract != REGIONAL_QUERY_CONTRACT:
+            raise ValueError(
+                f"旧淮安/宿迁任务的列表续检契约已失效（当前需要 {REGIONAL_QUERY_CONTRACT}），"
+                f"不能{action}。请通过“完整全量重建”创建新任务，勿恢复修复前的 paused/partial 任务"
+            )
+
+    @classmethod
+    def _contract_block_reason(cls, job: dict) -> str:
+        try:
+            cls._assert_putuo_query_contract(job, action="恢复")
+            cls._assert_regional_query_contract(job, action="恢复")
+        except ValueError as exc:
+            return str(exc)
+        return ""
+
+    @classmethod
+    def resume_block_reason(cls, job: dict | None) -> str:
+        """Resumable UI must distinguish a real resume from a task that can only be rebuilt."""
+        if not job:
+            return ""
+        reason = cls._contract_block_reason(job)
+        if reason:
+            return reason
+        if job.get("status") in {JobStatus.PAUSED, JobStatus.PARTIAL, JobStatus.COOLING, JobStatus.FAILED}:
+            if "请另建批次" in str(job.get("pause_reason") or ""):
+                return "该任务因旧版位置续检停在不可恢复状态，旧证据保留，请另建完整全量任务"
+        return ""
+
+    @classmethod
+    def _target_uses_snapshot_contract(cls, target: ScanTarget, job: dict) -> bool:
+        if target.collector_type == "putuo":
+            return cls._job_uses_snapshot_contract(job)
+        if target.collector_type in {"huaian", "suqian"}:
+            return cls._job_regional_contract(job) == REGIONAL_QUERY_CONTRACT
+        return False
 
     def _matching_jobs(self, districts: list[str], jobs: list[dict] | None = None) -> list[dict]:
         signature = sorted(districts)
@@ -162,6 +225,8 @@ class JobManager:
         candidates = jobs if jobs is not None else self.db.eligible_baselines()
         for job in candidates:
             if self._job_sources(job) != sorted(districts):
+                continue
+            if self._contract_block_reason(job):
                 continue
             if jobs is not None:
                 item_count = int(job.get("scan_item_count") or 0)
@@ -195,12 +260,7 @@ class JobManager:
             and latest["status"] in resumable
             and (not baseline or int(latest["id"]) > int(baseline["id"]))
         ):
-            try:
-                self._assert_putuo_query_contract(latest, action="恢复")
-            except ValueError:
-                # 查询契约已变化的旧任务不可自动恢复，改为创建新任务。
-                latest = None
-            if latest is not None:
+            if not self.resume_block_reason(latest):
                 action = "existing" if latest["status"] in {
                     JobStatus.PENDING, JobStatus.RUNNING, JobStatus.COOLING,
                 } else "resume"
@@ -211,6 +271,8 @@ class JobManager:
                     "job": latest,
                     "baseline": baseline,
                 }
+            # 查询契约已变化或旧版位置续检暂停的任务不可自动恢复，改为创建新任务；
+            # latest 仍返回给页面解释“为什么只能另建批次”。
         return {
             "action": "create",
             "mode": "incremental" if baseline else "full",
@@ -295,6 +357,13 @@ class JobManager:
                     f"所选基准任务的普陀区查询契约已过期（需要 {PUTUO_QUERY_CONTRACT}），"
                     "不能作为增量基线。请先对普陀区站点执行完整全量重建"
                 )
+        if self._targets_include_regional(districts):
+            baseline_contract = self._job_regional_contract(baseline)
+            if baseline_contract != REGIONAL_QUERY_CONTRACT:
+                raise ValueError(
+                    f"所选基准任务的淮安/宿迁列表续检契约已过期（需要 {REGIONAL_QUERY_CONTRACT}），"
+                    "不能作为增量基线。请先对淮安/宿迁站点执行完整全量重建"
+                )
 
     async def pause(self, job_id: int, reason: str = "用户手动暂停") -> None:
         job = self.db.get_job(job_id)
@@ -330,7 +399,9 @@ class JobManager:
             job = self.db.get_job(job_id)
             if not job or job["status"] not in {JobStatus.PAUSED, JobStatus.PARTIAL, JobStatus.COOLING, JobStatus.FAILED}:
                 raise ValueError("该任务当前不能恢复")
-            self._assert_putuo_query_contract(job, action="恢复")
+            blocked = self.resume_block_reason(job)
+            if blocked:
+                raise ValueError(blocked)
             active = self.active_job_for(self._job_sources(job))
             if active and int(active["id"]) != job_id:
                 raise ValueError(f"同站点已有活动任务 #{active['id']}，不能同时恢复旧任务")
@@ -562,7 +633,7 @@ class JobManager:
                                 rendered_checker=collector.check_rendered_link,
                                 rendered_hosts=getattr(collector, "rendered_hosts", None),
                             ) as checker:
-                                if target.collector_type == "putuo" and self._job_uses_snapshot_contract(job):
+                                if self._target_uses_snapshot_contract(target, job):
                                     generation_id = await self._ensure_generation(
                                         job, kind=job["mode"], target_key=target.key,
                                     )
@@ -581,7 +652,7 @@ class JobManager:
                         # 而恢复只从断点来源继续，永远不会回头处理它们，完成校验会因此死循环。
                         self.repo.mark_checking_as_retry(job_id)
                         for target_index, (target, collector) in enumerate(collectors):
-                            if not (target.collector_type == "putuo" and self._job_uses_snapshot_contract(job)):
+                            if not self._target_uses_snapshot_contract(target, job):
                                 continue
                             if self.repo.open_generation_item_count(job_id, target.key) == 0:
                                 continue
@@ -814,6 +885,8 @@ class JobManager:
 
     @classmethod
     def _job_uses_snapshot_contract(cls, job: dict) -> bool:
+        if cls._job_regional_contract(job) == REGIONAL_QUERY_CONTRACT:
+            return True
         contract = cls._job_query_contract(job)
         return contract == PUTUO_QUERY_CONTRACT or contract.endswith("-v3") or "snapshot" in contract
 
@@ -1095,7 +1168,10 @@ class JobManager:
                 return int(existing["id"])
         elif job.get("generation_id"):
             return int(job["generation_id"])
-        contract = self._job_query_contract(job) or PUTUO_QUERY_CONTRACT
+        if target_key.startswith(("huaian_", "suqian_")):
+            contract = self._job_regional_contract(job) or REGIONAL_QUERY_CONTRACT
+        else:
+            contract = self._job_query_contract(job) or PUTUO_QUERY_CONTRACT
         gen_id = self.repo.create_generation(
             job_id, target_key=target_key, generation_kind=kind, query_contract=contract,
             phase=ScanPhase.DISCOVERING,

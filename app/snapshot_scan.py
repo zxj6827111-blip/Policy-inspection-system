@@ -38,7 +38,7 @@ def list_item_from_generation_row(row: dict, target: ScanTarget) -> PolicyListIt
         published_date=listed,
         source_site=target.label,
         source_key=target.key,
-        source_channel_id=target.channel_id,
+        source_channel_id=row.get("channel_id") or target.channel_id,
         stable_id=row["stable_id"] or "",
         content_fingerprint=row.get("content_fingerprint") or "",
         api_record_id=row.get("api_record_id") or "",
@@ -116,7 +116,9 @@ async def discover_target_pages(
                 return {"new": new_count, "seen": reused_discovery, "pages": last_page}
             if not item.source_key:
                 item.source_key = target.key
+            if not item.source_site:
                 item.source_site = target.label
+            if not item.source_channel_id:
                 item.source_channel_id = target.channel_id
             if not item.stable_id:
                 item.stable_id = f"{target.key}|url:{item.url}"
@@ -198,7 +200,9 @@ async def discover_target_pages(
             for item in items:
                 if not item.source_key:
                     item.source_key = target.key
+                if not item.source_site:
                     item.source_site = target.label
+                if not item.source_channel_id:
                     item.source_channel_id = target.channel_id
                 if not item.stable_id:
                     item.stable_id = f"{target.key}|url:{item.url}"
@@ -245,6 +249,7 @@ async def discover_target_pages(
                 item.source_key = target.key
             if not item.source_site:
                 item.source_site = target.label
+            if not item.source_channel_id:
                 item.source_channel_id = target.channel_id
             if not item.stable_id:
                 item.stable_id = f"{target.key}|url:{item.url}"
@@ -308,6 +313,78 @@ async def discover_target_pages(
             page += 1
             continue
         page += 1
+
+    # 淮安/宿迁列表按发布时间排序，同时间条目跨页顺序会漂移：单轮发现可能跨页重复并漏项。
+    # 只在稳定身份总数少于官网声明总量时补采若干轮；位移只记账，不暂停任务。
+    if target.collector_type in {"huaian", "suqian"} and not capped and hasattr(collector, "fetch_list_page"):
+        stagnant_rounds = 0
+        for repair_round in range(1, 4):
+            if not is_running():
+                return {"new": new_count, "seen": reused_discovery, "pages": page}
+            remote_total = int(await collector.estimated_total() or 0) if hasattr(collector, "estimated_total") else 0
+            have = repo.generation_target_item_count(generation_id, target.key)
+            if remote_total <= have:
+                break
+            before = have
+            page_number = 1
+            declared = int(getattr(collector, "_declared_total_pages", 0) or declared_pages or 0)
+            max_page = declared or 10_000
+            duplicates = 0
+            round_seen: set[str] = set()
+            while page_number <= max_page and is_running():
+                items = await collector.fetch_list_page(page_number)
+                if not items:
+                    if not declared:
+                        break
+                    page_number += 1
+                    continue
+                for item in items:
+                    if not item.source_key:
+                        item.source_key = target.key
+                    if not item.source_site:
+                        item.source_site = target.label
+                    if not item.source_channel_id:
+                        item.source_channel_id = target.channel_id
+                    if not item.stable_id:
+                        item.stable_id = f"{target.key}|url:{item.url}"
+                    if item.stable_id in round_seen:
+                        duplicates += 1
+                    round_seen.add(item.stable_id)
+                    present_ids.add(item.stable_id)
+                    _id, created = repo.upsert_generation_item(generation_id, job_id, item)
+                    repo.upsert_source_inventory(item, generation_id)
+                    if created:
+                        new_count += 1
+                declared = max(declared, int(getattr(collector, "_declared_total_pages", 0) or 0))
+                max_page = declared or max_page
+                page_number += 1
+            after = repo.generation_target_item_count(generation_id, target.key)
+            added = max(0, after - before)
+            if added:
+                stagnant_rounds = 0
+                db.add_job_event(
+                    job_id, "list_shift_repaired",
+                    f"{target.label} 列表位移补采第 {repair_round} 轮：新识别稳定身份 {added} 条"
+                    f"（累计 {after}/{remote_total}，重复 {duplicates} 条按身份去重）",
+                    target_key=target.key, round=repair_round, added=added,
+                    have=after, remote_total=remote_total, duplicates=duplicates,
+                )
+            else:
+                stagnant_rounds += 1
+                if stagnant_rounds >= 2:
+                    break
+        try:
+            final_total = repo.generation_target_item_count(generation_id, target.key)
+            remote_total = int(await collector.estimated_total() or 0) if hasattr(collector, "estimated_total") else 0
+            if remote_total > final_total:
+                db.add_job_event(
+                    job_id, "list_total_gap",
+                    f"{target.label} 列表声明 {remote_total} 条，按稳定身份去重后 {final_total} 条；"
+                    "存在列表位移导致的跨页重复，已记录但不暂停任务",
+                    target_key=target.key, have=final_total, remote_total=remote_total,
+                )
+        except Exception:
+            pass
 
     if mark_absent:
         # Persisted generation membership survives a pause/restart. An in-memory set does not.

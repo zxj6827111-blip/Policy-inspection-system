@@ -462,3 +462,26 @@ def test_huaian_explicit_link_without_path_keeps_exact_url_and_identity():
     url = "https://www.huaian.gov.cn/col/file/xxgk/m/123/abc.html"
     item = collector._item_from_record(sample_record(id="", link=url, path=""), 1, 0)
     assert item.url == url and item.stable_id == f"huaian_government|url:{url}"
+
+
+@pytest.mark.asyncio
+async def test_huaian_snapshot_fetch_allows_total_change_but_strict_page_still_blocks():
+    collector = HuaianCollector(None, FakeHuaianApiSafety(), SCAN_TARGETS["huaian_government"])
+    collector.context = type(
+        "Context", (), {"request": FakeHuaianApiRequest({
+            1: {"value": {"total": 250, "list": [sample_record(id=f"r{i}") for i in range(100)]}},
+            2: {"value": {"total": 251, "list": [sample_record(id=f"r{i}") for i in range(100, 200)]}},
+        })}
+    )()
+    await collector.select_district("淮安市")
+    with pytest.raises(SafetyPause, match="总量在扫描期间发生变化"):
+        await collector._fetch_page(2)
+
+    items = await collector.fetch_list_page(2)
+    assert len(items) == 100
+    assert [item.item_index for item in items[:2]] == [0, 1]
+    assert await collector.estimated_total() == 251
+    assert collector._declared_total_pages == 3
+    assert [item.stable_id for item in await collector.discover_head_pages(2)][:1] == [
+        "huaian_government|id:r0"
+    ]

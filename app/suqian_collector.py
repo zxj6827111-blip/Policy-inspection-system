@@ -320,6 +320,25 @@ class SuqianCollector(_SuqianBase):
     async def estimated_total(self) -> int:
         return self._total_count or len(self._records)
 
+    def observed_total_count(self) -> int | None:
+        return self._total_count
+
+    @property
+    def _declared_total_pages(self) -> int:
+        return 1 if self._records else 0
+
+    async def fetch_list_page(self, page_number: int) -> list[PolicyListItem]:
+        if int(page_number) != 1:
+            return []
+        records = await self._fetch_list()
+        return [suqian_list_item(record, 1, index, self.target) for index, record in enumerate(records)]
+
+    async def discover_head_pages(self, max_pages: int = 2) -> list[PolicyListItem]:
+        # 单发 JSONP 列表没有分页；只取头部固定窗口做追赶，避免每轮重写全部条目。
+        records = await self._fetch_list()
+        limit = max(1, int(max_pages)) * 100
+        return [suqian_list_item(record, 1, index, self.target) for index, record in enumerate(records[:limit])]
+
     async def iter_items(self, district: str, start_page: int = 1, start_item_index: int = -1):
         if not self._records:
             await self._fetch_list()
@@ -516,7 +535,7 @@ class SuqianSzfwjCollector(_SuqianBase):
             if not self._robots.can_fetch("*", url):
                 raise SafetyPause(f"robots.txt 禁止自动访问目标路径：{urlparse(url).path}")
 
-    async def _fetch_page(self, page_number: int) -> list[PolicyListItem]:
+    async def _fetch_page(self, page_number: int, *, allow_total_change: bool = False) -> list[PolicyListItem]:
         assert self.context
         page_url = (
             self.list_url
@@ -540,9 +559,12 @@ class SuqianSzfwjCollector(_SuqianBase):
             if total_match:
                 total_pages = int(total_match.group(1))
                 total_count = int(total_match.group(3))
+                changed = (
+                    self._declared_pages not in (None, total_pages)
+                    or self._total_count not in (None, total_count)
+                )
                 if (int(total_match.group(2)) != page_number or total_count <= 0
-                        or self._declared_pages not in (None, total_pages)
-                        or self._total_count not in (None, total_count)):
+                        or (changed and not allow_total_change)):
                     raise SafetyPause("宿迁市政府文件列表页号、总量或分页不一致，未确认覆盖")
                 self._total_count = total_count
                 self._declared_pages = total_pages
@@ -572,6 +594,23 @@ class SuqianSzfwjCollector(_SuqianBase):
 
     async def estimated_total(self) -> int:
         return self._total_count or 0
+
+    def observed_total_count(self) -> int | None:
+        return self._total_count
+
+    @property
+    def _declared_total_pages(self) -> int:
+        return self._declared_pages or 0
+
+    async def fetch_list_page(self, page_number: int) -> list[PolicyListItem]:
+        return await self._fetch_page(page_number, allow_total_change=True)
+
+    async def discover_head_pages(self, max_pages: int = 2) -> list[PolicyListItem]:
+        found: list[PolicyListItem] = []
+        last_page = self._declared_pages or max_pages
+        for page_number in range(1, min(max(1, max_pages), last_page) + 1):
+            found.extend(await self.fetch_list_page(page_number))
+        return found
 
     async def iter_items(self, district: str, start_page: int = 1, start_item_index: int = -1):
         self._seen_identities = set()
