@@ -297,9 +297,9 @@ def main() -> None:
         processed = int(item_counts["processed"] or 0)
         conn.execute(
             """UPDATE scan_jobs SET generation_stats_json=?, examined_count=?, processed_count=?,
-               skipped_count=?, updated_at=? WHERE id=?""",
+               skipped_count=? WHERE id=?""",
             (json.dumps(stats, ensure_ascii=False), examined, processed,
-             examined - processed, now, job_id),
+             examined - processed, job_id),
         )
         counts = refresh_job_counts(conn, job_id)
 
