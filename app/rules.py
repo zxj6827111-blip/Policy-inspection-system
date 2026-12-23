@@ -625,7 +625,25 @@ def evaluate_record(
         if outcome != "hit":
             continue
         # Distinct source controls are retained individually, not as several tasks for one issue.
-        rows = [v for v in audit.rows if v["rule_code"] == code and v["status"] == "待核"]
+        rows = [v for v in audit.rows
+                if v["rule_code"] == code and v["status"] in {"待核", "不一致"}]
+        if code == "JS-DATE-003" and record.source_site == SCAN_TARGETS["suqian_zcwj"].label:
+            evidence_text = "；".join(v["evidence"] for v in rows)
+            findings.append(_finding(
+                code, "日期问题", "medium", MACHINE_CONFIRMED_BY_RULE,
+                f"发文日期与正文落款不一致：{evidence_text}",
+                page_value=record.page_document_number,
+                body_value=evidence_text,
+                evidence=record.url,
+                confidence=0.9,
+                allow_customer_output=True,
+                evidence_fields=[
+                    {"field_name": "发文日期与正文落款", "raw_value": evidence_text,
+                     "source_type": "page", "source_url": record.url},
+                    {"field_name": "URL", "raw_value": record.url, "source_type": "page"},
+                ],
+            ))
+            continue
         findings.append(_finding(
             code, "地方核查线索", "medium", MACHINE_SUSPECTED,
             f"{js.LABELS[code]}：{rows[0]['advice']}", page_value=record.page_document_number,

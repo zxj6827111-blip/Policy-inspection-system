@@ -220,7 +220,9 @@ DEFAULT_RULE_VERSIONS = [
     ("ORG-003", "1.0.0", 0, "联合发文机关证据不一致"),
     ("ORG-004", "1.0.0", 0, "标题主体与实际发文机关冲突"),
     ("ORG-005", "1.0.0", 0, "正文落款与实际发文机关冲突"),
-    *((code, "1.0.0", 0, label + "（仅线索）") for code, label in JIANGSU_LABELS.items()),
+    *((code, "1.0.0", 0, label + "（仅线索）") for code, label in JIANGSU_LABELS.items()
+      if code != "JS-DATE-003"),
+    ("JS-DATE-003", "2.0.0", 1, "发文日期与正文落款不一致（日期问题，正式）"),
 ]
 
 

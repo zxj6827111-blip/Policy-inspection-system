@@ -118,6 +118,7 @@ STRICT_AUTO_CONFIRM_RULES = frozenset(
         "DOC-002",
         "DATE-001",
         "DATE-002",
+        "JS-DATE-003",
     }
 )
 

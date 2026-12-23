@@ -78,7 +78,10 @@ def test_problem_is_single_underlying_date_conflict_not_a_year_plus_delay():
                listed_issue_date="2020-01-15")
     findings = inspect(r, WorkdayCalendar(provider=lambda day: True))
     date_finding, = [f for f in findings if f.rule_code == "JS-DATE-003"]
-    assert not date_finding.allow_customer_output and "2019-01-15" in date_finding.evidence
+    assert date_finding.allow_customer_output and date_finding.machine_status == "confirmed_by_rule"
+    assert date_finding.category == "日期问题"
+    assert "2019-01-15" in date_finding.detail
+    assert date_finding.evidence == r.url
     assert findings.outcomes["DATE-001"] == findings.outcomes["DOC-002"] == "insufficient"
     inverted = replace(r, authored_date=date(2020, 2, 15))
     only = next(f for f in inspect(inverted) if f.rule_code == "DATE-002")
