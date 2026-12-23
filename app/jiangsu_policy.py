@@ -325,14 +325,15 @@ class Audit:
 def _list_fields(r: PolicyRecord, audit: Audit):
     pairs = (
         ("JS-LIST-001", own_number(r.listed_document_number), own_number(r.page_document_number)),
-        ("JS-LIST-002", _date(r.listed_issue_date), r.authored_date if r.source_site == SCAN_TARGETS["suqian_zcwj"].label else None),
         ("JS-LIST-003", _state(r.listed_effectiveness), _state(r.effectiveness)),
     )
+    # 宿迁列表接口的 C_FWRQ 是后台隐藏字段，常与列表页实际显示的日期不一致；
+    # 列表页可见日期与详情页“发布日期”一致，不能用 C_FWRQ 判“列表与详情发文日期”。
+    if r.source_site == SCAN_TARGETS["suqian_zcwj"].label:
+        audit.outcomes["JS-LIST-002"] = "not_applicable"
     for code, listed, actual in pairs:
         if not (listed and actual):
             continue
-        if code == "JS-LIST-002" and audit.date_conflict:
-            continue  # The signature conflict includes this value; one underlying issue.
         conflict = listed != actual
         audit.note(code, "待核" if conflict else "已核对", f"列表：{listed}；详情：{actual}",
                    "核对列表和详情是否指同一版本，再修正错误字段。" if conflict else "仅确认同名字段一致。",

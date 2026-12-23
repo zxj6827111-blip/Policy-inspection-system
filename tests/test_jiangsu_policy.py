@@ -223,7 +223,9 @@ def test_links_require_visible_scoped_control_and_full_title():
 def test_list_values_never_repair_missing_details_and_local_version_preserves_old_snapshot():
     r = sample(SQ, listed_issue_date="2026-01-09", listed_effectiveness="有效", effectiveness="废止",
                listed_document_number="淮政发〔2026〕8号")
-    assert set(codes(r)) == {"JS-LIST-001", "JS-LIST-002", "JS-LIST-003"}
+    assert set(codes(r)) == {"JS-LIST-001", "JS-LIST-003"}
+    assert r.listed_issue_date != str(r.authored_date)
+    assert inspect(r).outcomes["JS-LIST-002"] == "not_applicable"
     assert codes(replace(r, page_document_number="", authored_date=None, effectiveness="")) == []
     old = sample()
     raw = asdict(old)
