@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from app.collector import desktop_chrome_user_agent  # noqa: E402
 from app.domain import PolicyRecord  # noqa: E402
 from app.findings_model import legacy_review_status  # noqa: E402
 from app.jiangsu_policy import body_kind  # noqa: E402
@@ -37,7 +38,6 @@ from app.suqian_collector import (  # noqa: E402
     _ZC_BODY,
     _body_has_image,
     _body_has_pdf,
-    desktop_chrome_user_agent,
 )
 
 EXPECTED_CONTENT = 71
