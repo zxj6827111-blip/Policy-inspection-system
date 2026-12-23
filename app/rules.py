@@ -30,6 +30,7 @@ DATE_RE = re.compile(r"((?:19|20)\d{2})\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{
 
 RULE_VERSIONS = {
     "META-001": "1.0.0",
+    "CONTENT-001": "1.0.0",
     "DOC-001": "1.0.0",
     "DOC-002": "1.0.0",
     "DOC-003": "1.0.0",
@@ -509,6 +510,15 @@ def _metadata_complete(record: PolicyRecord) -> bool:
                 and record.disclosure_attribute.strip())
 
 
+_CONTENT_MISSING_DETAILS = {
+    "无可核验正文": "详情页正文为空，没有任何正文内容",
+    "仅表头或署名": "详情页仅有表头或署名，没有正文内容",
+    "仅标题": "详情页仅有标题，没有正文内容",
+    "仅附件入口": "详情页仅有附件入口，正文未以文字呈现",
+    "图像待识别": "详情页正文仅为图片，未以文字呈现",
+}
+
+
 def evaluate_record(
     record: PolicyRecord,
     agency_rows: list[dict],
@@ -517,13 +527,18 @@ def evaluate_record(
     *,
     include_legacy_agency: bool = True,
     as_of: date | None = None,
+    body_has_image: bool = False,
 ) -> list[Finding]:
     findings = EvaluatedFindings(record)
     outcomes = findings.outcomes
     local = js.regional(record)
     if local and (not record.header_detected or js.secondary_role(record.title)):
         return findings
-    body_pending = local and js.body_kind(record) != "正文可读"
+    body_state = js.body_kind(record) if local else ""
+    if (local and record.district == "宿迁市" and body_has_image
+            and body_state in {"无可核验正文", "仅附件入口"}):
+        body_state = "图像待识别"
+    body_pending = local and body_state != "正文可读"
     audit = js.run_checks(record, as_of=as_of) if local else js.Audit()
     findings.regional_checks = audit.rows
     outcomes.update(audit.outcomes)
@@ -541,6 +556,30 @@ def evaluate_record(
                 + [{"field_name": v["label"], "raw_value": v["evidence"], "source_type": "mixed",
                     "source_url": v["reference_url"] or record.url} for v in rows],
         ))
+    if local and record.district == "宿迁市" and record.header_detected and not js.secondary_role(record.title):
+        if body_state != "正文可读":
+            findings.append(
+                _finding(
+                    "CONTENT-001",
+                    "内容问题",
+                    "high",
+                    MACHINE_CONFIRMED_BY_RULE,
+                    _CONTENT_MISSING_DETAILS.get(body_state, _CONTENT_MISSING_DETAILS["无可核验正文"]),
+                    page_value=body_state,
+                    body_value="正文未以文字呈现",
+                    evidence=f"{record.url}；正文状态：{body_state}",
+                    confidence=0.95,
+                    allow_customer_output=True,
+                    evidence_fields=[
+                        {"field_name": "正文状态", "raw_value": body_state, "source_type": "page",
+                         "source_url": record.url},
+                        {"field_name": "URL", "raw_value": record.url, "source_type": "page"},
+                    ],
+                )
+            )
+            outcomes["CONTENT-001"] = "hit"
+        else:
+            outcomes["CONTENT-001"] = "pass"
     outcomes["META-001"] = "not_applicable" if not record.header_detected else "insufficient"
     # Only complete, actually populated fields can close a previous missing-header finding.
     crossposted_order = bool(audit.order and record.issuing_agency != record.district + "人民政府")

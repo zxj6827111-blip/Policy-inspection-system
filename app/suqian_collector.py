@@ -152,6 +152,20 @@ async def _body(page: Page, selector: str) -> str:
     return ""
 
 
+async def _body_has_image(page: Page, selector: str) -> bool:
+    """正文区域是否存在可见图片（识别图片正文/扫描件页面）。"""
+    for scope in (selector, ".textNew"):
+        loc = page.locator(scope)
+        if await loc.count():
+            has_image = await loc.first.locator("img").evaluate_all(
+                "els => els.some(el => el.getClientRects().length > 0"
+                " && getComputedStyle(el).display !== 'none')"
+            )
+            if has_image:
+                return True
+    return False
+
+
 class _SuqianBase(BrowserCollector):
     def _detail_link_scopes(self) -> dict[str, str]:
         government = self.target.key == "suqian_szfwj"
@@ -354,8 +368,15 @@ class SuqianCollector(_SuqianBase):
 
     async def open_item(self, item: PolicyListItem) -> DetailInspection:
         if item.doc_flag == "external":
-            group = "未映射频道（含上级来源，层级未核）" if item.source_channel_id in SUQIAN_REFERENCE_CHANNELS else "未映射频道或详情地址异常"
-            raise ItemReviewRequired(f"宿迁{group}（{item.source_channel_id}）：仅有列表，详情未核验", "detail_scope")
+            if item.source_channel_id in SUQIAN_REFERENCE_CHANNELS:
+                raise ItemReviewRequired(
+                    "宿迁上级来源文件（国家级/国家部委/江苏省），不纳入本级检查范围",
+                    "out_of_scope",
+                )
+            raise ItemReviewRequired(
+                f"宿迁未映射频道或详情地址异常（{item.source_channel_id}）：仅有列表，详情未核验",
+                "detail_scope",
+            )
         return await self._open(item.url, item.title, government=False)
 
     async def open_detail_url(self, _district: str, url: str, fallback_title: str) -> DetailInspection:
@@ -403,6 +424,7 @@ class SuqianCollector(_SuqianBase):
             invalid_fields.append("发文日期（格式无效）")
 
         links = await self._extract_suqian_detail_links(page, page.url)
+        has_image = await _body_has_image(page, _ZC_BODY)
         record = PolicyRecord(
             district="宿迁市", title=title, url=page.url,
             source_id=self._source_ids.get(page.url, "") or values.get("索引号", ""),
@@ -420,6 +442,7 @@ class SuqianCollector(_SuqianBase):
         return DetailInspection(
             record=record, header_detected=True, missing_fields=missing_fields, invalid_fields=invalid_fields,
             review_reason="" if body_text else "未提取到独立正文，需人工核验，未判定通过",
+            body_has_image=has_image,
         )
 
     async def _extract_suqian_table_values(self, page: Page) -> dict[str, str]:
@@ -674,6 +697,7 @@ class SuqianSzfwjCollector(_SuqianBase):
         # 表格的 <publishtime> 属于公开时间，只有独立落款可提供成文日期。
         authored = regional_signature_date(body_text, values.get("发布机构", ""), "宿迁市", require_outer=True)
         links = await self._extract_szfwj_detail_links(page, page.url)
+        has_image = await _body_has_image(page, _SZ_BODY)
         record = PolicyRecord(
             district="宿迁市", title=title, url=page.url,
             source_id=values.get("索引号", ""),
@@ -690,6 +714,7 @@ class SuqianSzfwjCollector(_SuqianBase):
         return DetailInspection(
             record=record, header_detected=True, missing_fields=missing_fields, invalid_fields=invalid_fields,
             review_reason="" if body_text else "未提取到独立正文，需人工核验，未判定通过",
+            body_has_image=has_image,
         )
 
     async def _extract_szfwj_table_values(self, page: Page) -> dict[str, str]:

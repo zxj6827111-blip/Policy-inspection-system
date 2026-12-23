@@ -77,13 +77,32 @@ def test_problem_is_single_underlying_date_conflict_not_a_year_plus_delay():
                published_date=date(2020, 1, 20), body_text="宿迁市人民政府\n2020年1月15日",
                listed_issue_date="2020-01-15")
     findings = inspect(r, WorkdayCalendar(provider=lambda day: True))
-    assert [f.rule_code for f in findings] == ["JS-DATE-003"]
-    assert not findings[0].allow_customer_output and "2019-01-15" in findings[0].evidence
+    date_finding, = [f for f in findings if f.rule_code == "JS-DATE-003"]
+    assert not date_finding.allow_customer_output and "2019-01-15" in date_finding.evidence
     assert findings.outcomes["DATE-001"] == findings.outcomes["DOC-002"] == "insufficient"
     inverted = replace(r, authored_date=date(2020, 2, 15))
-    only, = inspect(inverted)
-    assert only.rule_code == "DATE-002" and "2020-01-15" in only.evidence
+    only = next(f for f in inspect(inverted) if f.rule_code == "DATE-002")
+    assert "2020-01-15" in only.evidence
     assert "早于所列发文日期" in only.detail
+
+
+def test_suqian_empty_body_is_content_missing_problem():
+    r = sample(SQ, body_text="", authored_date=None, published_date=None,
+               missing_metadata_fields=["文号"], page_document_number="")
+    findings = inspect(r)
+    content = [f for f in findings if f.rule_code == "CONTENT-001"]
+    assert len(content) == 1
+    assert content[0].machine_status == "confirmed_by_rule" and content[0].allow_customer_output
+    assert "正文为空" in content[0].detail
+    assert inspect(sample(SQ)).outcomes["CONTENT-001"] == "pass"
+    image_findings = evaluate_record(
+        sample(SQ, body_text="", authored_date=None, published_date=None),
+        [], WorkdayCalendar(), body_has_image=True,
+    )
+    image_content = [f for f in image_findings if f.rule_code == "CONTENT-001"]
+    assert image_content and "图片" in image_content[0].detail
+    assert not [f for f in inspect(sample(SQ, title="《某文件》政策解读", body_text=""))
+                if f.rule_code == "CONTENT-001"]
 
 
 def test_calendar_out_of_range_never_completes_a_delay_by_weekday_guess():

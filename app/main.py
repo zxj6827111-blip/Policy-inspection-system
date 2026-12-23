@@ -785,7 +785,7 @@ def policy_checks(
         outline = coverage.summaries(selected, fields, links)
         rows = fields + links + regional_checks(conn, job_id)
         for s in selected:
-            if not coverage.status(s).startswith("已归档"):
+            if not coverage.status(s).startswith(("已归档", "范围外")):
                 rows.append(dict(rule_code="JS-SELECTION", source_site=s["source_label"], title=s["title"],
                                  status=coverage.status(s), label="选样未归档", evidence=s["reason"] or "未完成",
                                  url="" if "/zcwjk/unresolved/" in s["url"] else s["url"],

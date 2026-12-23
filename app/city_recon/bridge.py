@@ -28,7 +28,8 @@ def bridge(conn, project: Project, batch: Batch):
                    if s.key in SCAN_TARGETS and (s.role == "aggregate") == (stage != "originals")}
         latest = {r["document_id"]: r["raw_json"] for r in conn.execute(
             "SELECT * FROM document_snapshots WHERE job_id=?", (job,))}
-        candidate = [r for r in selections(conn, job) if r["target_key"] in sources]
+        candidate = [r for r in selections(conn, job)
+                     if r["target_key"] in sources and not status(r).startswith("范围外")]
         if not candidate:
             raise ValueError(f"R4.2 作业 #{job} 缺该城市、阶段独立选样清册")
         pages = defaultdict(lambda: defaultdict(list))

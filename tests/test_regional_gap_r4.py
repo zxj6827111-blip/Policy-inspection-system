@@ -98,7 +98,8 @@ def test_unread_body_preserves_independent_date_check(text, expected):
     r = sample(SQ, body_text=text, authored_date=date(2026,12,15), page_document_number="宿办发〔2026〕22号")
     assert body_kind(r) == expected
     fs = evaluate_record(r,[],WorkdayCalendar())
-    assert [f.rule_code for f in fs] == ["DATE-002"]
+    expected_codes = {"DATE-002"} if expected == "正文可读" else {"CONTENT-001", "DATE-002"}
+    assert {f.rule_code for f in fs} == expected_codes
     if expected != "正文可读":
         assert "pass" not in fs.outcomes.values()
         assert not any(row["rule_code"] == "JS-DATE-003" for row in fs.regional_checks)

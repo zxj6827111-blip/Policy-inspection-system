@@ -76,14 +76,86 @@ def test_county_channel_transferred_to_inventory(channel, prefix):
     assert not item.doc_flag
 
 
-@pytest.mark.parametrize("channel", ["unknown", *sorted(SUQIAN_REFERENCE_CHANNELS)])
-async def test_unmapped_channel_never_opens_placeholder(channel):
+@pytest.mark.parametrize("channel", sorted(SUQIAN_REFERENCE_CHANNELS))
+async def test_reference_channel_is_out_of_scope(channel):
     item = suqian_list_item({"TITLE": "通知", "CHANNEL_ID": channel, "URL": "202406/sample.shtml"}, 1, 2, ZC)
     collector = SuqianCollector(None, None, ZC)
-    with pytest.raises(ItemReviewRequired, match="未核验"):
+    with pytest.raises(ItemReviewRequired) as exc:
         await collector.open_item(item)
+    assert exc.value.category == "out_of_scope"
     with pytest.raises(ItemReviewRequired, match="未访问"):
         await collector.open_detail_url(item.district, item.url, item.title)
+
+
+async def test_unknown_channel_still_requires_review():
+    item = suqian_list_item({"TITLE": "通知", "CHANNEL_ID": "unknown", "URL": "202406/sample.shtml"}, 1, 2, ZC)
+    collector = SuqianCollector(None, None, ZC)
+    with pytest.raises(ItemReviewRequired, match="未核验") as exc:
+        await collector.open_item(item)
+    assert exc.value.category == "detail_scope"
+
+
+async def test_out_of_scope_reference_item_is_skipped_without_exception(tmp_path):
+    db = Database(tmp_path / "scope.db")
+    db.initialize()
+    manager = JobManager(db)
+    job = db.create_job([ZC.label], "full", {})
+    item = suqian_list_item(
+        {"TITLE": "国务院办公厅关于印发《电子印章管理办法》的通知",
+         "CHANNEL_ID": sorted(SUQIAN_REFERENCE_CHANNELS)[0], "URL": "202511/sample.shtml"},
+        1, 0, ZC,
+    )
+
+    class ScopeCollector:
+        async def open_item(self, _item):
+            raise ItemReviewRequired("上级来源文件，不纳入本级检查范围", "out_of_scope")
+
+    await manager._process_list_item(job, db.get_job(job), ZC, item, ScopeCollector(), None, WorkdayCalendar(), {})
+    with db.connect() as conn:
+        row = dict(conn.execute("SELECT detail_status,reason FROM scan_item_results WHERE job_id=?", (job,)).fetchone())
+        assert row["detail_status"] == "out_of_scope"
+        assert conn.execute("SELECT COUNT(*) FROM scan_exceptions WHERE job_id=?", (job,)).fetchone()[0] == 0
+    assert db.get_job(job)["skipped_count"] == 1
+
+
+async def test_suqian_empty_content_is_content_problem_not_review_exception(tmp_path):
+    db = Database(tmp_path / "content.db")
+    db.initialize()
+    manager = JobManager(db)
+    job = db.create_job([ZC.label], "full", {})
+    url = "https://www.suqian.gov.cn/zcwjk/xqbmzc/202607/sample.shtml"
+    item = suqian_list_item(
+        {"TITLE": "关于印发《宿迁市市级环境质量自动监测站运维项目支出标准（试行）》的通知",
+         "CHANNEL_ID": "4d79b50ea5684d4b8b63643a46ff6071", "URL": "202607/sample.shtml"},
+        1, 0, ZC,
+    )
+    record = PolicyRecord(
+        "宿迁市", item.title, url, source_site=ZC.label, source_id="索引", issuing_agency="市财政局",
+        page_document_number="", published_date=DAY, authored_date=DAY,
+        body_text="", header_detected=True, missing_metadata_fields=["文号"],
+    )
+
+    class EmptyContentCollector:
+        async def open_item(self, _item):
+            detail = DetailInspection(
+                record, True, missing_fields=["文号"],
+                review_reason="未提取到独立正文，需人工核验，未判定通过", body_has_image=True,
+            )
+            return detail
+
+    await manager._process_list_item(job, db.get_job(job), ZC, item, EmptyContentCollector(), None, WorkdayCalendar(), {})
+    with db.connect() as conn:
+        findings = [dict(r) for r in conn.execute(
+            "SELECT rule_code,machine_status,allow_customer_output,is_current FROM rule_findings WHERE job_id=?", (job,)
+        )]
+        content = [f for f in findings if f["rule_code"] == "CONTENT-001"]
+        assert len(content) == 1
+        assert content[0]["machine_status"] == "confirmed_by_rule" and content[0]["allow_customer_output"] == 1
+        item_result = dict(conn.execute(
+            "SELECT detail_status FROM scan_item_results WHERE job_id=?", (job,)
+        ).fetchone())
+        assert item_result["detail_status"] == "content_missing"
+        assert conn.execute("SELECT COUNT(*) FROM scan_exceptions WHERE job_id=?", (job,)).fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("target,status,payload", [

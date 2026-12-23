@@ -492,7 +492,7 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
         examined_by_district.setdefault(source, int(job["examined_count"]))
     # 尚未开始或中途暂停时也应明确标明“列表未完成”，不能按无问题结案。
     local_coverage = {
-        r.label: {"checked": 0, "review": 0} for r in SCAN_TARGETS.values()
+        r.label: {"checked": 0, "review": 0, "out_of_scope": 0} for r in SCAN_TARGETS.values()
         if r.key.startswith(("huaian_", "suqian_")) and r.label in sources
     }
     pending_findings = Counter(
@@ -511,11 +511,13 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
             continue
         if entry["page_number"] == 0 and entry["item_index"] < 0:
             continue
-        counts = local_coverage.setdefault(entry["source_label"], {"checked": 0, "review": 0})
-        if entry["detail_status"] in ("checked_complete", "checked_incomplete"):
+        counts = local_coverage.setdefault(entry["source_label"], {"checked": 0, "review": 0, "out_of_scope": 0})
+        if entry["detail_status"] in ("checked_complete", "checked_incomplete", "content_missing"):
             counts["checked"] += 1
         elif entry["detail_status"] in ("exception", "detail_review"):
             counts["review"] += 1
+        elif entry["detail_status"] == "out_of_scope":
+            counts["out_of_scope"] += 1
     summary_rows = []
     for source in sources:
         source_categories = [
@@ -535,7 +537,9 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
             source_processed = counts["checked"]
             source_skipped = max(source_examined - source_processed, 0)
             details = summary.get(source, {})
-            label = f"列表{coverage_label}；详情待核 {counts['review']} 条；" + details.get("summary","选样台账不可还原，未推定全项通过")
+            label = (f"列表{coverage_label}；详情待核 {counts['review']} 条；"
+                     f"范围外（上级来源，不纳入本级核验） {counts['out_of_scope']} 条；"
+                     + details.get("summary","选样台账不可还原，未推定全项通过"))
             if pending_by_source[source]:
                 label += f"；关联链接待核 {pending_by_source[source]} 项"
             if pending_findings[source]:
@@ -679,6 +683,8 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
         "reused_current_no_header": "当期 URL 复用（无表头 PASS）",
         "exception": "采集异常，待核验",
         "detail_review": "仅保留页面和链接，待人工核验",
+        "content_missing": "已检查，正文缺失问题",
+        "out_of_scope": "范围外（上级来源，不纳入本级核验）",
     }
     date_review_docs = {f["document_id"] for f in findings if f["rule_code"] == "JS-DATE-003"}
     # 地方任务以实际采集时的观察结论为准，不以当前日历补出历史超期或合规结论。

@@ -172,6 +172,8 @@ def selections(conn, job_id):
 
 
 def status(sel):
+    if sel["detail_status"] == "out_of_scope":
+        return "范围外（上级来源）"
     if sel["detail_status"] == "exception":
         return "详情未归档"
     if sel["archived_id"] and not sel["captured"]:
@@ -204,17 +206,19 @@ def summaries(selected, checks, targets):
     for source in sorted(groups.keys() | files.keys() | links.keys()):
         group, docs = groups[source], files[source]
         archived = [s for s in group if status(s).startswith("已归档")]
+        out_of_scope = [s for s in group if status(s).startswith("范围外")]
         missing = sum("read" not in fields for fields in docs.values())
         undecided = sum("open" in fields for fields in docs.values())
         attachments = sum(r["label"] == "附件" and r["content_status"] != "已核对" for r in links[source])
         primary = len({r["document_id"] for r in links[source] if r.get("main_verified")})
         interpretations = sum(r["label"] == "政策解读" and r["content_status"] != "已核对" for r in links[source])
         absent = sum(r["status"] == "未执行" for r in links[source])
-        count = len(group) - len(archived) if group else None
-        reasons = sorted({status(s) for s in group if not status(s).startswith("已归档")})
+        count = len(group) - len(archived) - len(out_of_scope) if group else None
+        reasons = sorted({status(s) for s in group if not status(s).startswith(("已归档", "范围外"))})
         why = "、".join(f"{key} {sum(status(s)==key for s in group)} 件" for key in reasons)
         selection = (f"本轮选样 {len(group)} 件，已归档 {len(archived)} 件（复用 "
-                     f"{sum('复用' in status(s) for s in group)} 件），本轮未归档 {count} 件" + (f"（{why}）" if why else "")
+                     f"{sum('复用' in status(s) for s in group)} 件），范围外（上级来源，不纳入本级核验） "
+                     f"{len(out_of_scope)} 件，本轮未归档 {count} 件" + (f"（{why}）" if why else "")
                      if group else "本轮选样及未归档数不可还原")
         summary = (f"{selection}；正文未读或缺证 {missing} 件；关键字段未核 {undecided} 件；"
                    f"主附件要素已核 {primary} 件；附件待取证 {attachments} 项；解读未核 {interpretations} 项；关联未执行 {absent} 项")

@@ -111,6 +111,7 @@ NON_CUSTOMER_RULES = frozenset(
 STRICT_AUTO_CONFIRM_RULES = frozenset(
     {
         "META-001",
+        "CONTENT-001",
         "DOC-001",
         "DOC-002",
         "DATE-001",

@@ -1121,8 +1121,12 @@ class JobManager:
             knowledge=self._knowledge_for_district(target.district),
             as_of=inspection_date(self.db.get_job(job_id)["created_at"]) if job_id and
             target.collector_type in {"huaian", "suqian"} else None,
+            body_has_image=inspection.body_has_image,
         )
         if pending:
+            if any(f.rule_code == "CONTENT-001" for f in findings):
+                inspection.review_reason = ""
+                return findings, "content_missing", "详情页无正文文字，已记录 CONTENT-001"
             inspection.review_reason = (inspection.review_reason or body_kind(record)) + "；正文未核实，仅查独立字段"
             return findings, "detail_review", inspection.review_reason
         if target.key == "suqian_szfwj" and not record.published_date:
@@ -1498,6 +1502,25 @@ class JobManager:
                 target, self._coerce_inspection(await collector.open_item(item)),
             )
         except ItemReviewRequired as exc:
+            if exc.category == "out_of_scope":
+                self._record_item_result(
+                    job_id, item, DetailInspection(record=None, header_detected=False),
+                    detail_status="out_of_scope", reason=str(exc), baseline_job_id=baseline_job_id,
+                )
+                if generation_item_id is not None:
+                    self.repo.complete_generation_item(
+                        generation_item_id, status="completed", detail_status="out_of_scope",
+                    )
+                    self._advance_progress_once(
+                        job_id, target.label, item, skipped=True, current_url=item.url,
+                        generation_item_id=generation_item_id,
+                    )
+                else:
+                    self._advance_progress(
+                        job_id, target.label, item.page_number, item.item_index,
+                        skipped=True, current_url=item.url,
+                    )
+                return
             self.repo.record_scan_exception(job_id, item, exc.category, str(exc), needs_review=exc.category == "detail_scope")
             self._record_item_result(
                 job_id, item, DetailInspection(record=None, header_detected=False),
@@ -1807,7 +1830,8 @@ class JobManager:
                 return
             rows = conn.execute(
                 """SELECT source_label, COUNT(*) AS total,
-                     SUM(detail_status IN ('checked_complete','checked_incomplete','no_header_pass')) AS processed
+                     SUM(detail_status IN ('checked_complete','checked_incomplete','no_header_pass',
+                                           'content_missing')) AS processed
                    FROM scan_item_results WHERE job_id=? AND NOT (page_number=0 AND item_index<0)
                    GROUP BY source_label""", (job_id,),
             ).fetchall()
