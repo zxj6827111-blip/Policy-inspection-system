@@ -589,9 +589,11 @@ def run_checks(record: PolicyRecord, *, as_of: date | None = None) -> Audit:
             if stamps and (len(stamps) > 1 or record.authored_date not in stamps):
                 audit.date_conflict = True
                 inverted = bool(record.published_date and record.published_date < record.authored_date)
-                audit.note("JS-DATE-003", "不一致",
+                audit.note("JS-DATE-003", "待核" if inverted else "不一致",
                            f"详情发文日：{record.authored_date}；署名片段：{'、'.join(map(str, stamps))}",
-                           "详情页发文日期与正文落款不一致，已作为日期问题记录。", hit=not inverted)
+                           "并入日期倒置项，核对落款。" if inverted
+                           else "详情页发文日期与正文落款不一致，已作为日期问题记录。",
+                           hit=not inverted)
         _list_fields(record, audit)
         _links(record, audit)
         return audit
@@ -608,7 +610,7 @@ def run_checks(record: PolicyRecord, *, as_of: date | None = None) -> Audit:
     )
     if audit.date_conflict:
         inverted = bool(date_value and record.published_date and record.published_date < date_value)
-        audit.note("JS-DATE-003", "不一致", detail,
+        audit.note("JS-DATE-003", "待核" if inverted else "不一致", detail,
                    "并入日期倒置项，核对落款。" if inverted else "详情页发文日期与正文落款不一致，已作为日期问题记录。",
                    hit=not inverted)
     elif date_value and audit.signatures:
