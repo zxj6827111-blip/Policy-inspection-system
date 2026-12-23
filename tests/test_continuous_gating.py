@@ -100,6 +100,63 @@ async def test_stale_full_due_is_skipped_but_incremental_still_runs(gating_runti
     assert datetime.fromisoformat(row["next_full_reconcile_at"]) > now + timedelta(days=6)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,completion_kind,cooldown_future", [
+    ("paused", "interrupted", True),
+    ("failed", "failed", True),
+])
+async def test_scheduler_does_not_duplicate_site_with_pending_auto_wakeup(
+    gating_runtime, monkeypatch, status, completion_kind, cooldown_future,
+):
+    manager, db = gating_runtime
+    labels = [t.label for t in targets_for_site("municipal_putuo")]
+    baseline_id = db.create_job(labels, "full", {}, 0, None)
+    db.update_job(baseline_id, status="completed", coverage_status="complete")
+    monkeypatch.setattr(manager, "eligible_baseline_for", lambda _labels: {"id": baseline_id})
+    old_id = db.create_job(labels, "incremental", {}, 0, baseline_id)
+    db.update_job(
+        old_id, status=status, completion_kind=completion_kind,
+        cooldown_until=(datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+    )
+    manager.repo.get_or_create_schedule("municipal_putuo", labels)
+    past = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+    manager.repo.update_schedule(
+        "municipal_putuo", next_incremental_at=past, next_full_reconcile_at=None,
+    )
+
+    async def fake_run(_job_id):
+        return None
+
+    monkeypatch.setattr(manager, "_run", fake_run)
+    await manager._tick_continuous_schedules()
+    assert sorted(job["id"] for job in db.list_jobs()) == [baseline_id, old_id]
+
+
+@pytest.mark.asyncio
+async def test_blocked_auto_retry_does_not_spin_or_resume_duplicate(tmp_path):
+    db = Database(tmp_path / "blocked-retry.db")
+    db.initialize()
+    manager = JobManager(db)
+    pending_id = db.create_job(["普陀区"], "incremental", {}, 0)
+    db.update_job(pending_id, status="pending")
+    failed_id = db.create_job(["普陀区"], "incremental", {}, 0)
+    db.update_job(
+        failed_id, status="failed", completion_kind="failed",
+        last_error="TimeoutError",
+        cooldown_until=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
+    )
+
+    assert await manager.resume_due_jobs() == []
+    failed = db.get_job(failed_id)
+    assert failed["status"] == "failed" and failed["cooldown_until"] is None
+    with db.connect() as conn:
+        blocked = conn.execute(
+            "SELECT message FROM job_events WHERE job_id=? AND event_type='auto_resume_blocked'",
+            (failed_id,),
+        ).fetchall()
+    assert len(blocked) == 1 and str(pending_id) in blocked[0]["message"]
+
+
 def test_interval_drift_converges_from_env(gating_runtime):
     """改环境变量里的周期后，表里的间隔和下一轮时间必须跟着收敛（不改代码也能生效）。"""
     manager, _db = gating_runtime

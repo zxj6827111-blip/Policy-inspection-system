@@ -214,6 +214,23 @@ class JobManager:
             job for job in matching if job["status"] == JobStatus.PENDING
         ), None)
 
+    def scheduled_blocking_job(self, districts: list[str], jobs: list[dict] | None = None) -> dict | None:
+        """Site owner for continuous scheduling: active, or an automatic wakeup still owed.
+
+        Paused/partial/failed jobs with cooldown_until are about to resume by
+        themselves. Creating another scheduled job for the same site during that
+        window caused duplicate pending/failed jobs after a service restart.
+        """
+        active = self.active_job_for(districts, jobs)
+        if active is not None:
+            return active
+        for job in self._matching_jobs(districts, jobs):
+            if job["status"] in {JobStatus.PAUSED, JobStatus.PARTIAL, JobStatus.FAILED} and (
+                job.get("cooldown_until") or job.get("completion_kind") == "interrupted"
+            ):
+                return job
+        return None
+
     def last_completed_for(self, districts: list[str], jobs: list[dict] | None = None) -> dict | None:
         completed = [
             job for job in self._matching_jobs(districts, jobs)
@@ -852,7 +869,13 @@ class JobManager:
                 continue
             try:
                 await self.resume(int(row["id"]), automatic=True)
-            except ValueError:
+            except ValueError as exc:
+                current = self.db.get_job(int(row["id"]))
+                if current and current.get("cooldown_until"):
+                    # Do not retry a blocked wakeup every 60s, and do not later start
+                    # a duplicate once the blocking job finishes.
+                    self.db.update_job(int(row["id"]), cooldown_until=None)
+                    self.db.add_job_event(int(row["id"]), "auto_resume_blocked", str(exc))
                 continue
             resumed.append(int(row["id"]))
         return resumed
@@ -2028,7 +2051,7 @@ class JobManager:
                 incremental_hours=cfg.incremental_interval_hours,
                 reconcile_days=cfg.full_reconcile_interval_days,
             )
-            if not schedule.get("enabled") or self.active_job_for(labels):
+            if not schedule.get("enabled") or self.scheduled_blocking_job(labels):
                 continue
             due_full = schedule.get("next_full_reconcile_at") and datetime.fromisoformat(
                 schedule["next_full_reconcile_at"]
@@ -2062,7 +2085,7 @@ class JobManager:
                 backed_up = True
             # 备份可能要几十秒；这期间被中断的任务可能已经恢复成 running/pending。
             # 创建前必须再查一次，否则会排出一个同站点的重复任务。
-            if self.active_job_for(labels):
+            if self.scheduled_blocking_job(labels):
                 continue
             if due_full:
                 job_id = self.db.create_job(

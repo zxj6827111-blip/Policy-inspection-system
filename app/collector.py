@@ -28,6 +28,9 @@ from app.safety import RISK_TEXT, SafetyController
 DATE_VALUE_RE = re.compile(r"(?:19|20)\d{2}-\d{1,2}-\d{1,2}")
 SOURCE_ID_RE = re.compile(r"(?:/|id=)(\d{5,})(?:\.html|&|$)")
 TUN_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+# 市级平台区县列表接口偶发慢响应：单次等待与 safe_goto 的页面超时对齐，并在
+# _click_list_response 里按共享安全节奏重试，避免一次翻页超时把整任务打成 failed。
+LIST_RESPONSE_TIMEOUT_SECONDS = 45.0
 LOCAL_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home", ".corp")
 
 DETAIL_METADATA_READY = """() => {
@@ -1030,12 +1033,8 @@ class BrowserCollector:
         site_id = DISTRICT_SITE_IDS.get(district)
         if not site_id:
             raise SafetyPause(f"未配置区县站点标识：{district}")
-        async with self.page.expect_response(
-            lambda response: is_district_list_response(response, site_id),
-            timeout=20_000,
-        ) as response_info:
-            await self._click_and_observe(self.page, button.click, 500)
-        await self._load_list_response(await response_info.value, district)
+        response = await self._click_list_response(site_id, button.click)
+        await self._load_list_response(response, district)
         await self.page.locator(".district-toggle-btn").filter(has_text=district).wait_for(timeout=10_000)
 
     async def _load_list_response(self, response, district: str) -> None:
@@ -1054,6 +1053,67 @@ class BrowserCollector:
             raise SafetyPause(f"区县筛选结果与目标不一致：{district}")
         self._current_records = records
         self._estimated_total = total
+
+    async def _click_list_response(self, site_id: str, click):
+        """Click a list filter/pagination control and wait for /gwk/policy/page.
+
+        Transient response timeouts are retried with the shared safety backoff.
+        Persistent failures reach SafetyController's consecutive-failure limit
+        and become CooldownPause (auto-resume) instead of failing the job. A
+        matching response arriving during backoff is consumed without clicking
+        again, so a slow page cannot be skipped by a second click.
+        """
+        assert self.page
+        loop = asyncio.get_running_loop()
+        last_error: Exception | None = None
+        for attempt in range(self.safety.config.max_retries + 1):
+            await self.safety.before_request()
+            response_future: asyncio.Future = loop.create_future()
+
+            def capture(response) -> None:
+                if not response_future.done() and is_district_list_response(response, site_id):
+                    response_future.set_result(response)
+
+            self.page.on("response", capture)
+            try:
+                try:
+                    await click()
+                    response = await asyncio.wait_for(
+                        asyncio.shield(response_future),
+                        timeout=LIST_RESPONSE_TIMEOUT_SECONDS,
+                    )
+                except (asyncio.TimeoutError, TimeoutError):
+                    timeout_error = PlaywrightTimeout(
+                        f'Timeout {int(LIST_RESPONSE_TIMEOUT_SECONDS * 1000)}ms exceeded '
+                        'while waiting for event "response"'
+                    )
+                    last_error = timeout_error
+                    self.safety.after_request(None, error=timeout_error)
+                    if attempt >= self.safety.config.max_retries:
+                        raise timeout_error
+                    await self.safety.retry_wait(attempt + 1)
+                    if not response_future.done():
+                        continue
+                    response = response_future.result()
+                except SafetyPause:
+                    raise
+                except Exception as exc:
+                    last_error = exc
+                    self.safety.after_request(None, error=exc)
+                    if attempt >= self.safety.config.max_retries:
+                        raise
+                    await self.safety.retry_wait(attempt + 1)
+                    continue
+                await self.page.wait_for_timeout(500)
+                try:
+                    visible = (await self.page.locator("body").inner_text())[:3000]
+                except Exception:
+                    visible = ""
+                self.safety.after_request(response.status, visible)
+                return response
+            finally:
+                self.page.remove_listener("response", capture)
+        raise last_error or RuntimeError("列表接口无响应")
 
     async def _click_and_observe(self, page: Page, click, wait_ms: int) -> None:
         statuses: list[int] = []
@@ -1381,25 +1441,10 @@ class BrowserCollector:
         site_id = next(iter({str(record.get("siteId") or "") for record in self._current_records}), "")
         if not site_id:
             raise SafetyPause("无法确定当前区县站点标识，采集器需要更新")
-        await self.safety.before_request()
-        try:
-            async with self.page.expect_response(
-                lambda response: is_district_list_response(response, site_id),
-                timeout=20_000,
-            ) as response_info:
-                await next_button.click()
-            response = await response_info.value
-            district = next(name for name, configured_id in DISTRICT_SITE_IDS.items() if configured_id == site_id)
-            await self._load_list_response(response, district)
-            await self.page.wait_for_timeout(500)
-            visible = (await self.page.locator("main").inner_text())[:2000]
-            self.safety.after_request(response.status, visible)
-            return True
-        except SafetyPause:
-            raise
-        except Exception as exc:
-            self.safety.after_request(None, error=exc)
-            raise
+        response = await self._click_list_response(site_id, next_button.click)
+        district = next(name for name, configured_id in DISTRICT_SITE_IDS.items() if configured_id == site_id)
+        await self._load_list_response(response, district)
+        return True
 
 
 class LinkChecker:
