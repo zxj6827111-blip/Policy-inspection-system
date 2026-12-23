@@ -2673,7 +2673,7 @@ async def backups_list_endpoint(
 class CreateBackupRequest(BaseModel):
     label: str = "api"
     prune: bool = False
-    retention_days: int = Field(default=30, ge=1, le=365)
+    retention_days: int | None = Field(default=None, ge=1, le=365)
 
 
 @app.post("/api/backups")

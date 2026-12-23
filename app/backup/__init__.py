@@ -371,12 +371,13 @@ def list_backups(backup_dir: Path | str) -> list[dict[str, Any]]:
     return results
 
 
-def prune_old_backups(backup_dir: Path | str, retention_days: int = 30) -> list[str]:
-    """删除超过保留期的备份及其 .sha256 sidecar。
+def prune_old_backups(backup_dir: Path | str, retention_days: int | None = None) -> list[str]:
+    """清理旧库备份，始终保留最新一份及其 .sha256 sidecar。
 
     Args:
         backup_dir: 备份目录。
-        retention_days: 保留天数（默认 30）。
+        retention_days: 为 None 时只保留最新一份备份（默认）；给定时还额外保留
+            修改时间在保留期内的备份。
 
     Returns:
         已删除文件路径列表（含 .db 与 .sha256）。
@@ -384,22 +385,34 @@ def prune_old_backups(backup_dir: Path | str, retention_days: int = 30) -> list[
     backup_dir = Path(backup_dir)
     if not backup_dir.exists():
         return []
-    cutoff = datetime.now(timezone.utc).timestamp() - retention_days * 86400
+    candidates = sorted(
+        backup_dir.glob("policy_inspector_*.db"),
+        key=lambda path: (path.stat().st_mtime, path.name),
+        reverse=True,
+    )
+    if not candidates:
+        return []
+    newest = candidates[0]
+    cutoff = (
+        datetime.now(timezone.utc).timestamp() - retention_days * 86400
+        if retention_days is not None else None
+    )
     deleted: list[str] = []
-    for p in backup_dir.glob("*.db"):
-        if p.stat().st_mtime < cutoff:
-            sidecar = p.with_name(p.name + ".sha256")
+    for p in candidates[1:]:
+        if cutoff is not None and p.stat().st_mtime >= cutoff:
+            continue
+        sidecar = p.with_name(p.name + ".sha256")
+        try:
+            p.unlink()
+            deleted.append(str(p))
+        except OSError:
+            pass
+        if sidecar.exists():
             try:
-                p.unlink()
-                deleted.append(str(p))
+                sidecar.unlink()
+                deleted.append(str(sidecar))
             except OSError:
                 pass
-            if sidecar.exists():
-                try:
-                    sidecar.unlink()
-                    deleted.append(str(sidecar))
-                except OSError:
-                    pass
     return deleted
 
 

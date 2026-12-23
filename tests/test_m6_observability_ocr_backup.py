@@ -251,6 +251,39 @@ class TestBackupRestore:
         # dry_run 不应写入目标文件
         assert not dest.exists(), "dry_run=True 不应写入目标"
 
+    def test_prune_old_backups_keeps_only_latest_by_default(self, tmp_path: Path):
+        import os
+
+        from app.backup import prune_old_backups
+
+        backup_dir = tmp_path / "backups"
+        backup_dir.mkdir()
+        names = [
+            "policy_inspector_pre-scan_20261219_090219.db",
+            "policy_inspector_pre-scan_20261221_153324.db",
+            "policy_inspector_pre-scan_20261222_181219.db",
+        ]
+        for index, name in enumerate(names):
+            path = backup_dir / name
+            path.write_bytes(b"db")
+            sidecar = path.with_name(path.name + ".sha256")
+            sidecar.write_text(f"hash  {name}\n", encoding="utf-8")
+            os.utime(path, (1000 + index, 1000 + index))
+            os.utime(sidecar, (1000 + index, 1000 + index))
+        other = backup_dir / "notes.db"
+        other.write_bytes(b"keep")
+        os.utime(other, (1, 1))
+
+        deleted = prune_old_backups(backup_dir)
+
+        assert (backup_dir / names[-1]).exists()
+        assert (backup_dir / (names[-1] + ".sha256")).exists()
+        for name in names[:-1]:
+            assert not (backup_dir / name).exists()
+            assert not (backup_dir / (name + ".sha256")).exists()
+        assert other.exists()
+        assert len(deleted) == 4
+
 
 # ===========================================================================
 # 3. 深度健康检查

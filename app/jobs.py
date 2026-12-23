@@ -38,8 +38,8 @@ from app.snapshot_scan import (
     refresh_generation_stats,
 )
 
-# 每轮自动扫描前的一次库快照：保留半年、低于水位不备、24 小时内不重复备。
-SCAN_BACKUP_KEEP_DAYS = 183
+# 每轮自动扫描前的一次库快照：只保留最新一份、低于水位不备、24 小时内不重复备。
+SCAN_BACKUP_KEEP_DAYS: int | None = None
 SCAN_BACKUP_MIN_FREE_GIB = 8.0
 SCAN_BACKUP_GRACE_HOURS = 24.0
 
@@ -1958,7 +1958,7 @@ class JobManager:
             pruned = []
         note = f"扫描前备份完成：{path.name}（{path.stat().st_size / 2 ** 20:.0f}MiB）"
         if pruned:
-            note += f"，清理过期 {len(pruned)} 个文件"
+            note += f"，清理旧备份 {len(pruned)} 个文件"
         return note
 
     def ensure_continuous_scheduler(self) -> None:
