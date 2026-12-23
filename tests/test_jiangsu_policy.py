@@ -103,7 +103,9 @@ def test_suqian_empty_body_is_content_missing_problem():
     assert not [f for f in image_findings if f.rule_code == "CONTENT-001"]
     image_content = [f for f in image_findings if f.rule_code == "CONTENT-002"]
     assert image_content and "图片" in image_content[0].detail
-    assert image_content[0].machine_status == "hint" and not image_content[0].allow_customer_output
+    assert image_content[0].category == "显示问题"
+    assert image_content[0].machine_status == "confirmed_by_rule" and image_content[0].allow_customer_output
+    assert "不作为问题" not in image_content[0].detail
     assert image_content[0].evidence == image_content[0].evidence.strip()
     assert image_findings.outcomes["CONTENT-001"] == "not_applicable"
     pdf_findings = evaluate_record(
@@ -112,6 +114,7 @@ def test_suqian_empty_body_is_content_missing_problem():
     )
     pdf_content = [f for f in pdf_findings if f.rule_code == "CONTENT-002"]
     assert pdf_content and "PDF" in pdf_content[0].detail
+    assert pdf_content[0].category == "显示问题" and pdf_content[0].allow_customer_output
     assert pdf_content[0].page_value == "PDF展示"
     assert not [f for f in inspect(sample(SQ, title="《某文件》政策解读", body_text=""))
                 if f.rule_code in {"CONTENT-001", "CONTENT-002"}]

@@ -127,7 +127,7 @@ def test_content_missing_evidence_is_a_clickable_url(delivery):
     assert exporter._link_target(URL + "；正文未以文字呈现") == URL
 
 
-def test_image_display_is_marked_in_all_export_but_not_formal_export(delivery):
+def test_image_display_is_a_formal_display_problem_with_clickable_evidence(delivery):
     db, client = delivery
     rec = PolicyRecord(
         SQ.district, "图片正文测试", URL, issuing_agency="虚构测试单位", source_site=SQ.label,
@@ -142,15 +142,19 @@ def test_image_display_is_marked_in_all_export_but_not_formal_export(delivery):
     db.update_job(job, status="completed", coverage_status="complete", completion_kind="full",
                   finished_at=utc_now(), processed_count=1, examined_count=1, estimated_total=1)
     formal = download(client, job, True)
-    assert formal["客户正式问题"].max_row == 1
-    assert "CONTENT-002" not in str([list(s.values) for s in formal])
+    sheet = formal["客户正式问题"]
+    assert sheet.max_row == 2
+    row = next(r for r in sheet.iter_rows(min_row=2) if r[5].value == "CONTENT-002")
+    assert row[6].value == "显示问题"
+    assert row[10].value == URL and row[10].hyperlink is not None
     all_rows = download(client, job)
     review = all_rows["复核明细"]
     marker = next(r for r in review.iter_rows(min_row=2) if r[5].value == "CONTENT-002")
-    assert marker[12].value == "否"
+    assert marker[12].value == "是"
     assert marker[9].value == URL and marker[9].hyperlink is not None
-    assert all_rows["客户正式问题"].max_row == 1
-    assert "仅标记，不作为问题" in all_rows["问题汇总"]["E2"].value
+    assert all_rows["问题汇总"]["B2"].value == "显示问题"
+    assert all_rows["问题汇总"]["C2"].value == 1
+    assert "正文以图片/PDF展示（显示问题） 1 条" in all_rows["问题汇总"]["E2"].value
 
 
 def test_no_issue_not_confused_with_complete_and_old_task_does_not_read_current_header(delivery):

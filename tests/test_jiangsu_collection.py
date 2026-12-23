@@ -158,7 +158,7 @@ async def test_suqian_empty_content_is_content_problem_not_review_exception(tmp_
         assert conn.execute("SELECT COUNT(*) FROM scan_exceptions WHERE job_id=?", (job,)).fetchone()[0] == 0
 
 
-async def test_suqian_image_or_pdf_body_is_marked_not_a_formal_problem(tmp_path):
+async def test_suqian_image_or_pdf_body_is_a_formal_display_problem(tmp_path):
     db = Database(tmp_path / "display.db")
     db.initialize()
     manager = JobManager(db)
@@ -185,20 +185,21 @@ async def test_suqian_image_or_pdf_body_is_marked_not_a_formal_problem(tmp_path)
     await manager._process_list_item(job, db.get_job(job), ZC, item, ImageCollector(), None, WorkdayCalendar(), {})
     with db.connect() as conn:
         content = [dict(r) for r in conn.execute(
-            "SELECT rule_code,machine_status,allow_customer_output,is_current FROM rule_findings WHERE job_id=?",
+            "SELECT rule_code,category,machine_status,allow_customer_output,is_current FROM rule_findings WHERE job_id=?",
             (job,),
         ) if r["rule_code"].startswith("CONTENT-")]
         assert len(content) == 1
         assert content[0]["rule_code"] == "CONTENT-002"
-        assert content[0]["machine_status"] == "hint" and content[0]["allow_customer_output"] == 0
+        assert content[0]["category"] == "显示问题"
+        assert content[0]["machine_status"] == "confirmed_by_rule" and content[0]["allow_customer_output"] == 1
         row = dict(conn.execute(
             "SELECT detail_status FROM scan_item_results WHERE job_id=?", (job,)
         ).fetchone())
         assert row["detail_status"] == "content_displayed"
         assert conn.execute("SELECT COUNT(*) FROM scan_exceptions WHERE job_id=?", (job,)).fetchone()[0] == 0
     counts = db.get_job(job)
-    assert counts["formal_finding_count"] == 0
-    assert counts["hint_count"] >= 1
+    assert counts["formal_finding_count"] == 1
+    assert counts["hint_count"] == 0
 
 
 @pytest.mark.parametrize("target,status,payload", [

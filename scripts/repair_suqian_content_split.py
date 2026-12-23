@@ -1,8 +1,8 @@
 """Backfill Suqian job 66: split CONTENT-001 into no-text problems and image/PDF display markers.
 
 Rules:
-- CONTENT-001 (formal customer problem): page has no body text and no inline image/PDF.
-- CONTENT-002 (hint only, never customer-formal): body is directly displayed as image or PDF.
+- CONTENT-001 (category 内容问题, formal): page has no body text and no inline image/PDF.
+- CONTENT-002 (category 显示问题, formal): body is directly displayed as image or PDF.
 
 For every current CONTENT-001 finding in the target job, probe the live detail page with the
 same image/PDF checks as the collector. Image/PDF pages get a new CONTENT-002 row and the old
@@ -43,7 +43,7 @@ from app.suqian_collector import (  # noqa: E402
 EXPECTED_CONTENT = 71
 EXPECTED_SCOPE = 351
 REASON_MISSING = "详情页无正文文字，已记录 CONTENT-001"
-REASON_DISPLAY = "详情页正文以图片/PDF形式展示，已标记 CONTENT-002（不作为问题）"
+REASON_DISPLAY = "详情页正文以图片/PDF形式展示，已记录 CONTENT-002（显示问题）"
 
 
 def _hash(value) -> str:
@@ -207,10 +207,10 @@ def main() -> None:
                 auto_confirm_allowed,degraded
             ) VALUES(?,?,?,?,?,?,?,?,?)""",
             ("CONTENT-002", "1.0.0", now, None, "",
-             "正文以图片或PDF形式直接展示（仅标记，不作为问题）", 0, 0, 0),
+             "正文以图片或PDF形式直接展示（显示问题）", 1, 1, 0),
         )
         conn.execute(
-            """UPDATE rule_versions SET allow_customer_output=0, auto_confirm_allowed=0, degraded=0
+            """UPDATE rule_versions SET allow_customer_output=1, auto_confirm_allowed=1, degraded=0
                WHERE rule_id='CONTENT-002' AND version='1.0.0'"""
         )
         conn.execute(
@@ -257,7 +257,7 @@ def main() -> None:
                     ),
                 )
 
-        # 66 image/PDF rows: create CONTENT-002 hint and supersede CONTENT-001.
+        # 66 image/PDF rows: create CONTENT-002 display problem and supersede CONTENT-001.
         for row, has_image, has_pdf in display_rows:
             doc_id = int(row["document_id"])
             page_value, detail = _content_display_detail(has_image, has_pdf)
@@ -282,10 +282,10 @@ def main() -> None:
                     site_scope,manual_recheck
                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
-                    job_id, doc_id, "CONTENT-002", "内容问题", "low",
-                    legacy_review_status("hint", "unreviewed"), detail,
+                    job_id, doc_id, "CONTENT-002", "显示问题", "medium",
+                    legacy_review_status("confirmed_by_rule", "unreviewed"), detail,
                     page_value, "正文未以文字呈现", evidence, now,
-                    "hint", "unreviewed", version, 0.95, 0,
+                    "confirmed_by_rule", "unreviewed", version, 0.95, 1,
                     json.dumps(evidence_fields, ensure_ascii=False),
                     stable_key, stable_key, fingerprint, None, None,
                     row["source_site"] or "宿迁市", 0,

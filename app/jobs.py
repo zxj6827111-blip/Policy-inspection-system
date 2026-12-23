@@ -1127,7 +1127,7 @@ class JobManager:
         if pending:
             if any(f.rule_code == "CONTENT-002" for f in findings):
                 inspection.review_reason = ""
-                return findings, "content_displayed", "详情页正文以图片/PDF形式展示，已标记 CONTENT-002（不作为问题）"
+                return findings, "content_displayed", "详情页正文以图片/PDF形式展示，已记录 CONTENT-002（显示问题）"
             if any(f.rule_code == "CONTENT-001" for f in findings):
                 inspection.review_reason = ""
                 return findings, "content_missing", "详情页无正文文字，已记录 CONTENT-001"

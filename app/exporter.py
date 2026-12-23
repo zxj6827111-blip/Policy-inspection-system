@@ -31,7 +31,7 @@ from app.task_snapshot import (
 HEAD_FILL = PatternFill("solid", fgColor="1F4E78")
 ALERT_FILL = PatternFill("solid", fgColor="FCE4D6")
 LARGE_SHEET_ROW_THRESHOLD = 5_000
-EXPORT_CACHE_VERSION = 10
+EXPORT_CACHE_VERSION = 11
 
 _WORKDAY_CALENDAR = WorkdayCalendar(provider=is_workday)
 _FALLBACK_WORKDAY_CALENDAR = WorkdayCalendar()
@@ -556,7 +556,7 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
             source_skipped = max(source_examined - source_processed, 0)
             details = summary.get(source, {})
             label = (f"列表{coverage_label}；详情待核 {counts['review']} 条；"
-                     f"正文以图片/PDF展示（仅标记，不作为问题） {counts['displayed']} 条；"
+                     f"正文以图片/PDF展示（显示问题） {counts['displayed']} 条；"
                      f"范围外（上级来源，不纳入本级核验） {counts['out_of_scope']} 条；"
                      + details.get("summary","选样台账不可还原，未推定全项通过"))
             if pending_by_source[source]:
@@ -703,7 +703,7 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
         "exception": "采集异常，待核验",
         "detail_review": "仅保留页面和链接，待人工核验",
         "content_missing": "已检查，正文缺失问题",
-        "content_displayed": "已检查，正文以图片/PDF展示（仅标记，不作为问题）",
+        "content_displayed": "已检查，正文以图片/PDF展示（显示问题）",
         "out_of_scope": "范围外（上级来源，不纳入本级核验）",
     }
     date_review_docs = {f["document_id"] for f in findings if f["rule_code"] == "JS-DATE-003"}

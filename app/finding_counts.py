@@ -29,7 +29,7 @@ COUNT_FIELD_HELP = {
     "formal_finding_count": (
         "客户正式问题数：human_confirmed（AGENCY-*/ORG-* 除外）；"
         "或 machine_status=confirmed_by_rule 且规则属于 "
-        "META/DOC/DATE 严格自动确认白名单且 allow_customer_output=1。"
+        "META/CONTENT/DOC/DATE 严格自动确认白名单且 allow_customer_output=1。"
     ),
     "suspected_count": "机器状态为 suspected 的线索数。",
     "hint_count": "机器状态为 hint 的提示数。",

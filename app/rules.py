@@ -522,12 +522,10 @@ _CONTENT_MISSING_DETAILS = {
 
 def _content_display_detail(has_image: bool, has_pdf: bool) -> tuple[str, str]:
     if has_image and has_pdf:
-        return "图片/PDF展示", (
-            "详情页正文以图片和 PDF 形式直接展示，未提供文字版（仅标记展示形式，不作为问题）"
-        )
+        return "图片/PDF展示", "详情页正文以图片和 PDF 形式直接展示，未提供文字版"
     if has_pdf:
-        return "PDF展示", "详情页正文以 PDF 形式直接展示，未提供文字版（仅标记展示形式，不作为问题）"
-    return "图片展示", "详情页正文以图片形式直接展示，未提供文字版（仅标记展示形式，不作为问题）"
+        return "PDF展示", "详情页正文以 PDF 形式直接展示，未提供文字版"
+    return "图片展示", "详情页正文以图片形式直接展示，未提供文字版"
 
 
 def evaluate_record(
@@ -572,15 +570,15 @@ def evaluate_record(
             findings.append(
                 _finding(
                     "CONTENT-002",
-                    "内容问题",
-                    "low",
-                    MACHINE_HINT,
+                    "显示问题",
+                    "medium",
+                    MACHINE_CONFIRMED_BY_RULE,
                     detail,
                     page_value=page_value,
                     body_value="正文未以文字呈现",
                     evidence=record.url,
                     confidence=0.95,
-                    allow_customer_output=False,
+                    allow_customer_output=True,
                     evidence_fields=[
                         {"field_name": "正文状态", "raw_value": page_value, "source_type": "page",
                          "source_url": record.url},
