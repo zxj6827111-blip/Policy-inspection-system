@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import inspect
 import ipaddress
 import json
@@ -95,8 +96,8 @@ SCOPED_LINKS_JS = """els => (""" + VISIBLE_LINKS_JS + """)(els).map(item => {
 
 
 def comparable_title(value: str) -> str:
-    """忽略网页渲染带来的换行、空白和全半角差异，仍保留文字顺序校验。"""
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value or ""))
+    """忽略网页渲染带来的换行、空白、全半角和 HTML 实体编码差异，仍保留文字顺序校验。"""
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", html.unescape(value or "")))
 
 
 class UnsafeLinkDestination(RuntimeError):

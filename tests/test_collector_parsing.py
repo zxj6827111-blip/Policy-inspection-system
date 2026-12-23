@@ -49,6 +49,10 @@ def test_comparable_title_ignores_rendering_whitespace_and_full_width_forms():
     assert comparable_title("上海　政策\n文件") == comparable_title("上海 政策文件")
 
 
+def test_comparable_title_unescapes_html_entities():
+    assert comparable_title("《&#60;淮安市古淮河保护条例&#62;》") == comparable_title("《<淮安市古淮河保护条例>》")
+
+
 @pytest.mark.asyncio
 async def test_detail_metadata_reloads_once_after_transient_timeout(monkeypatch):
     class DelayedDetailPage:
