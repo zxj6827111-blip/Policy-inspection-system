@@ -94,6 +94,7 @@ def test_suqian_empty_body_is_content_missing_problem():
     assert len(content) == 1
     assert content[0].machine_status == "confirmed_by_rule" and content[0].allow_customer_output
     assert "正文为空" in content[0].detail
+    assert content[0].evidence == r.url
     assert inspect(sample(SQ)).outcomes["CONTENT-001"] == "pass"
     image_findings = evaluate_record(
         sample(SQ, body_text="", authored_date=None, published_date=None),

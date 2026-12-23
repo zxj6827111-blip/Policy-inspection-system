@@ -165,7 +165,7 @@ def main() -> None:
             version = "1.0.0"
             page_value = "无正文文字"
             body_value = ""
-            evidence = f"{doc['url']}；正文未以文字呈现"
+            evidence = doc["url"]
             fingerprint = _hash([
                 stable_key, version, doc["content_hash"], CONTENT_DETAIL,
                 page_value, body_value, evidence, evidence_fields,

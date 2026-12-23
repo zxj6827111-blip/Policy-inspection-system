@@ -105,6 +105,28 @@ def test_public_titles_and_notes_stay_text_in_both_paths(delivery, prefix):
     assert download(client, job, True)["客户正式问题"].max_row == 1
 
 
+def test_content_missing_evidence_is_a_clickable_url(delivery):
+    db, client = delivery
+    rec = PolicyRecord(
+        SQ.district, "空正文测试", URL, issuing_agency="虚构测试单位", source_site=SQ.label,
+        source_id="case-only", header_detected=True, body_text="", missing_metadata_fields=["文号"],
+    )
+    job = db.create_job([SQ.label], "full", {})
+    repo = Repository(db)
+    did = repo.save_record(job, rec, evaluate_record(rec, [], WorkdayCalendar()))
+    item = PolicyListItem(SQ.district, 1, 0, rec.title, rec.url, source_site=SQ.label, source_key=SQ.key)
+    repo.record_scan_item(job, item, detail_status="content_missing", document_id=did, header_detected=True)
+    repo.record_job_document(job, did, SQ.label, 1, 0, "processed")
+    db.update_job(job, status="completed", coverage_status="complete", completion_kind="full",
+                  finished_at=utc_now(), processed_count=1, examined_count=1, estimated_total=1)
+    book = download(client, job, True)
+    sheet = book["客户正式问题"]
+    row = next(r for r in sheet.iter_rows(min_row=2) if r[5].value == "CONTENT-001")
+    assert row[10].value == URL
+    assert row[10].hyperlink is not None and row[10].hyperlink.target == URL
+    assert exporter._link_target(URL + "；正文未以文字呈现") == URL
+
+
 def test_no_issue_not_confused_with_complete_and_old_task_does_not_read_current_header(delivery):
     db, client = delivery
     first, did = seed(db, title="历史校验\x01数据", day=7)

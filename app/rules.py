@@ -567,7 +567,7 @@ def evaluate_record(
                     _CONTENT_MISSING_DETAILS.get(body_state, _CONTENT_MISSING_DETAILS["无可核验正文"]),
                     page_value=body_state,
                     body_value="正文未以文字呈现",
-                    evidence=f"{record.url}；正文状态：{body_state}",
+                    evidence=record.url,
                     confidence=0.95,
                     allow_customer_output=True,
                     evidence_fields=[

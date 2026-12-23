@@ -31,7 +31,7 @@ from app.task_snapshot import (
 HEAD_FILL = PatternFill("solid", fgColor="1F4E78")
 ALERT_FILL = PatternFill("solid", fgColor="FCE4D6")
 LARGE_SHEET_ROW_THRESHOLD = 5_000
-EXPORT_CACHE_VERSION = 8
+EXPORT_CACHE_VERSION = 9
 
 _WORKDAY_CALENDAR = WorkdayCalendar(provider=is_workday)
 _FALLBACK_WORKDAY_CALENDAR = WorkdayCalendar()
@@ -127,6 +127,19 @@ def _export_text(value: str) -> str:
     return value
 
 
+def _link_target(value: str) -> str | None:
+    """链接列只对真实链接设超链接；带说明后缀的证据列取开头的 URL 作为跳转目标。"""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text.startswith(("http://", "https://")) or "未映射（库存编号：" in text:
+        return None
+    if not re.search(r"[\s；;，,。]", text):
+        return text
+    match = re.match(r"https?://[^\s；;，,。]+", text)
+    return match.group(0) if match else None
+
+
 def _write_sheet(workbook: Workbook, name: str, headers: list[str], rows: list[tuple]) -> None:
     sheet = workbook.create_sheet(name)
     sheet.append(headers)
@@ -145,9 +158,9 @@ def _write_sheet(workbook: Workbook, name: str, headers: list[str], rows: list[t
         link_column = len(headers)
         for row_index in range(2, sheet.max_row + 1):
             cell = sheet.cell(row_index, link_column)
-            if (isinstance(cell.value, str) and cell.value.startswith(("http://", "https://"))
-                    and "未映射（库存编号：" not in cell.value):
-                cell.hyperlink = cell.value
+            target = _link_target(cell.value)
+            if target:
+                cell.hyperlink = target
                 cell.style = "Hyperlink"
     else:
         alert_sheet = name in {"超期与日期问题", "文号与机构问题", "外链问题", "元数据问题",
@@ -156,12 +169,12 @@ def _write_sheet(workbook: Workbook, name: str, headers: list[str], rows: list[t
                                "整改任务跟踪"}
         for row in sheet.iter_rows(min_row=2):
             for cell in row:
-                if (isinstance(cell.value, str) and cell.value.startswith(("http://", "https://"))
-                        and "未映射（库存编号：" not in cell.value
+                target = _link_target(cell.value)
+                if (target
                         and (name not in {"关联待核", "关联核查", "专项核验"}
                              or headers[cell.column-1] == "原页链接"
                              or (name != "关联核查" and cell.column == len(headers)))):
-                    cell.hyperlink = cell.value
+                    cell.hyperlink = target
                     cell.style = "Hyperlink"
                 if alert_sheet:
                     cell.fill = ALERT_FILL
