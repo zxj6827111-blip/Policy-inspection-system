@@ -31,6 +31,7 @@ DATE_RE = re.compile(r"((?:19|20)\d{2})\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{
 RULE_VERSIONS = {
     "META-001": "1.0.0",
     "CONTENT-001": "1.0.0",
+    "CONTENT-002": "1.0.0",
     "DOC-001": "1.0.0",
     "DOC-002": "1.0.0",
     "DOC-003": "1.0.0",
@@ -514,9 +515,19 @@ _CONTENT_MISSING_DETAILS = {
     "无可核验正文": "详情页正文为空，没有任何正文内容",
     "仅表头或署名": "详情页仅有表头或署名，没有正文内容",
     "仅标题": "详情页仅有标题，没有正文内容",
-    "仅附件入口": "详情页仅有附件入口，正文未以文字呈现",
+    "仅附件入口": "详情页仅有附件入口，没有正文文字",
     "图像待识别": "详情页正文仅为图片，未以文字呈现",
 }
+
+
+def _content_display_detail(has_image: bool, has_pdf: bool) -> tuple[str, str]:
+    if has_image and has_pdf:
+        return "图片/PDF展示", (
+            "详情页正文以图片和 PDF 形式直接展示，未提供文字版（仅标记展示形式，不作为问题）"
+        )
+    if has_pdf:
+        return "PDF展示", "详情页正文以 PDF 形式直接展示，未提供文字版（仅标记展示形式，不作为问题）"
+    return "图片展示", "详情页正文以图片形式直接展示，未提供文字版（仅标记展示形式，不作为问题）"
 
 
 def evaluate_record(
@@ -528,6 +539,7 @@ def evaluate_record(
     include_legacy_agency: bool = True,
     as_of: date | None = None,
     body_has_image: bool = False,
+    body_has_pdf: bool = False,
 ) -> list[Finding]:
     findings = EvaluatedFindings(record)
     outcomes = findings.outcomes
@@ -535,9 +547,6 @@ def evaluate_record(
     if local and (not record.header_detected or js.secondary_role(record.title)):
         return findings
     body_state = js.body_kind(record) if local else ""
-    if (local and record.district == "宿迁市" and body_has_image
-            and body_state in {"无可核验正文", "仅附件入口"}):
-        body_state = "图像待识别"
     body_pending = local and body_state != "正文可读"
     audit = js.run_checks(record, as_of=as_of) if local else js.Audit()
     findings.regional_checks = audit.rows
@@ -557,7 +566,31 @@ def evaluate_record(
                     "source_url": v["reference_url"] or record.url} for v in rows],
         ))
     if local and record.district == "宿迁市" and record.header_detected and not js.secondary_role(record.title):
-        if body_state != "正文可读":
+        image_display = body_has_image or body_state == "图像待识别"
+        if body_state != "正文可读" and (image_display or body_has_pdf):
+            page_value, detail = _content_display_detail(image_display, body_has_pdf)
+            findings.append(
+                _finding(
+                    "CONTENT-002",
+                    "内容问题",
+                    "low",
+                    MACHINE_HINT,
+                    detail,
+                    page_value=page_value,
+                    body_value="正文未以文字呈现",
+                    evidence=record.url,
+                    confidence=0.95,
+                    allow_customer_output=False,
+                    evidence_fields=[
+                        {"field_name": "正文状态", "raw_value": page_value, "source_type": "page",
+                         "source_url": record.url},
+                        {"field_name": "URL", "raw_value": record.url, "source_type": "page"},
+                    ],
+                )
+            )
+            outcomes["CONTENT-002"] = "hit"
+            outcomes["CONTENT-001"] = "not_applicable"
+        elif body_state != "正文可读":
             findings.append(
                 _finding(
                     "CONTENT-001",
@@ -565,7 +598,7 @@ def evaluate_record(
                     "high",
                     MACHINE_CONFIRMED_BY_RULE,
                     _CONTENT_MISSING_DETAILS.get(body_state, _CONTENT_MISSING_DETAILS["无可核验正文"]),
-                    page_value=body_state,
+                    page_value="无正文文字",
                     body_value="正文未以文字呈现",
                     evidence=record.url,
                     confidence=0.95,
@@ -578,8 +611,10 @@ def evaluate_record(
                 )
             )
             outcomes["CONTENT-001"] = "hit"
+            outcomes["CONTENT-002"] = "not_applicable"
         else:
             outcomes["CONTENT-001"] = "pass"
+            outcomes["CONTENT-002"] = "pass"
     outcomes["META-001"] = "not_applicable" if not record.header_detected else "insufficient"
     # Only complete, actually populated fields can close a previous missing-header finding.
     crossposted_order = bool(audit.order and record.issuing_agency != record.district + "人民政府")

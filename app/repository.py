@@ -528,7 +528,8 @@ class Repository:
                 """SELECT * FROM scan_item_results
                 WHERE job_id=? AND url=? AND detail_status!='exception'
                 ORDER BY CASE WHEN detail_status IN
-                    ('checked_complete','checked_incomplete','no_header_pass') THEN 0 ELSE 1 END,
+                    ('checked_complete','checked_incomplete','no_header_pass',
+                     'content_missing','content_displayed') THEN 0 ELSE 1 END,
                     checked_at DESC LIMIT 1""",
                 (job_id, url),
             ).fetchone()

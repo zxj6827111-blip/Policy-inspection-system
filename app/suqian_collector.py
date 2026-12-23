@@ -153,15 +153,53 @@ async def _body(page: Page, selector: str) -> str:
 
 
 async def _body_has_image(page: Page, selector: str) -> bool:
-    """正文区域是否存在可见图片（识别图片正文/扫描件页面）。"""
+    """正文区域是否存在已加载的可见内容图片（排除 16px 图标和破图）。
+
+    大图在 domcontentloaded 后可能仍在加载；短暂轮询，避免把尚未加载完的
+    扫描件误判为“无正文”。
+    """
     for scope in (selector, ".textNew"):
         loc = page.locator(scope)
         if await loc.count():
             has_image = await loc.first.locator("img").evaluate_all(
-                "els => els.some(el => el.getClientRects().length > 0"
-                " && getComputedStyle(el).display !== 'none')"
+                """async els => {
+                    const loaded = el => {
+                        if (!el.complete || el.naturalWidth < 100 || el.naturalHeight < 100) return false;
+                        const rect = el.getBoundingClientRect();
+                        const style = getComputedStyle(el);
+                        return rect.width >= 100 && rect.height >= 100
+                            && style.display !== 'none' && style.visibility !== 'hidden';
+                    };
+                    if (!els.length) return false;
+                    const deadline = Date.now() + 5000;
+                    while (Date.now() < deadline) {
+                        if (els.some(loaded)) return true;
+                        if (els.every(el => el.complete)) return false;
+                        await new Promise(resolve => setTimeout(resolve, 200));
+                    }
+                    return els.some(loaded);
+                }"""
             )
             if has_image:
+                return True
+    return False
+
+
+async def _body_has_pdf(page: Page, selector: str) -> bool:
+    """正文区域是否直接嵌入 PDF 阅读器/文档对象（不是普通附件下载链接）。"""
+    for scope in (selector, ".textNew"):
+        loc = page.locator(scope)
+        if await loc.count():
+            has_pdf = await loc.first.locator("iframe, embed, object").evaluate_all(
+                """els => els.some(el => {
+                    const type = (el.getAttribute('type') || '').toLowerCase();
+                    const src = (el.getAttribute('src') || el.getAttribute('data') || '').toLowerCase();
+                    const style = getComputedStyle(el);
+                    return style.display !== 'none' && style.visibility !== 'hidden'
+                        && (type.includes('pdf') || src.includes('pdf'));
+                })"""
+            )
+            if has_pdf:
                 return True
     return False
 
@@ -425,6 +463,7 @@ class SuqianCollector(_SuqianBase):
 
         links = await self._extract_suqian_detail_links(page, page.url)
         has_image = await _body_has_image(page, _ZC_BODY)
+        has_pdf = await _body_has_pdf(page, _ZC_BODY)
         record = PolicyRecord(
             district="宿迁市", title=title, url=page.url,
             source_id=self._source_ids.get(page.url, "") or values.get("索引号", ""),
@@ -443,6 +482,7 @@ class SuqianCollector(_SuqianBase):
             record=record, header_detected=True, missing_fields=missing_fields, invalid_fields=invalid_fields,
             review_reason="" if body_text else "未提取到独立正文，需人工核验，未判定通过",
             body_has_image=has_image,
+            body_has_pdf=has_pdf,
         )
 
     async def _extract_suqian_table_values(self, page: Page) -> dict[str, str]:
@@ -698,6 +738,7 @@ class SuqianSzfwjCollector(_SuqianBase):
         authored = regional_signature_date(body_text, values.get("发布机构", ""), "宿迁市", require_outer=True)
         links = await self._extract_szfwj_detail_links(page, page.url)
         has_image = await _body_has_image(page, _SZ_BODY)
+        has_pdf = await _body_has_pdf(page, _SZ_BODY)
         record = PolicyRecord(
             district="宿迁市", title=title, url=page.url,
             source_id=values.get("索引号", ""),
@@ -715,6 +756,7 @@ class SuqianSzfwjCollector(_SuqianBase):
             record=record, header_detected=True, missing_fields=missing_fields, invalid_fields=invalid_fields,
             review_reason="" if body_text else "未提取到独立正文，需人工核验，未判定通过",
             body_has_image=has_image,
+            body_has_pdf=has_pdf,
         )
 
     async def _extract_szfwj_table_values(self, page: Page) -> dict[str, str]:

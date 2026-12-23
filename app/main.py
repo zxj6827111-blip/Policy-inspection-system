@@ -654,6 +654,8 @@ async def item_stats(job_id: int, _user: CurrentUser = Depends(require_login)):
         "current_url_reused": counts.get("reused_current_detail", 0) + counts.get("reused_current_no_header", 0),
         "exception": counts.get("exception", 0),
         "detail_review": counts.get("detail_review", 0),
+        "content_missing": counts.get("content_missing", 0),
+        "content_displayed": counts.get("content_displayed", 0),
         "by_status": counts,
     }
 

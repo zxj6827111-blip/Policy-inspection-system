@@ -111,6 +111,7 @@ class DetailInspection:
     # Preserve scoped links even if the article cannot be evaluated as an original policy.
     review_reason: str = ""
     body_has_image: bool = False
+    body_has_pdf: bool = False
 
 
 @dataclass

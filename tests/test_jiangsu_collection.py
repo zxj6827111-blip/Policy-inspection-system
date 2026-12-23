@@ -139,7 +139,7 @@ async def test_suqian_empty_content_is_content_problem_not_review_exception(tmp_
         async def open_item(self, _item):
             detail = DetailInspection(
                 record, True, missing_fields=["文号"],
-                review_reason="未提取到独立正文，需人工核验，未判定通过", body_has_image=True,
+                review_reason="未提取到独立正文，需人工核验，未判定通过",
             )
             return detail
 
@@ -156,6 +156,49 @@ async def test_suqian_empty_content_is_content_problem_not_review_exception(tmp_
         ).fetchone())
         assert item_result["detail_status"] == "content_missing"
         assert conn.execute("SELECT COUNT(*) FROM scan_exceptions WHERE job_id=?", (job,)).fetchone()[0] == 0
+
+
+async def test_suqian_image_or_pdf_body_is_marked_not_a_formal_problem(tmp_path):
+    db = Database(tmp_path / "display.db")
+    db.initialize()
+    manager = JobManager(db)
+    job = db.create_job([ZC.label], "full", {})
+    url = "https://www.suqian.gov.cn/zcwjk/xqbmzc/202607/sample.shtml"
+    item = suqian_list_item(
+        {"TITLE": "关于印发《宿迁市市级环境质量自动监测站运维项目支出标准（试行）》的通知",
+         "CHANNEL_ID": "4d79b50ea5684d4b8b63643a46ff6071", "URL": "202607/sample.shtml"},
+        1, 0, ZC,
+    )
+    record = PolicyRecord(
+        "宿迁市", item.title, url, source_site=ZC.label, source_id="索引", issuing_agency="市财政局",
+        page_document_number="", published_date=DAY, authored_date=DAY,
+        body_text="", header_detected=True, missing_metadata_fields=["文号"],
+    )
+
+    class ImageCollector:
+        async def open_item(self, _item):
+            return DetailInspection(
+                record, True, missing_fields=["文号"],
+                review_reason="未提取到独立正文，需人工核验，未判定通过", body_has_image=True,
+            )
+
+    await manager._process_list_item(job, db.get_job(job), ZC, item, ImageCollector(), None, WorkdayCalendar(), {})
+    with db.connect() as conn:
+        content = [dict(r) for r in conn.execute(
+            "SELECT rule_code,machine_status,allow_customer_output,is_current FROM rule_findings WHERE job_id=?",
+            (job,),
+        ) if r["rule_code"].startswith("CONTENT-")]
+        assert len(content) == 1
+        assert content[0]["rule_code"] == "CONTENT-002"
+        assert content[0]["machine_status"] == "hint" and content[0]["allow_customer_output"] == 0
+        row = dict(conn.execute(
+            "SELECT detail_status FROM scan_item_results WHERE job_id=?", (job,)
+        ).fetchone())
+        assert row["detail_status"] == "content_displayed"
+        assert conn.execute("SELECT COUNT(*) FROM scan_exceptions WHERE job_id=?", (job,)).fetchone()[0] == 0
+    counts = db.get_job(job)
+    assert counts["formal_finding_count"] == 0
+    assert counts["hint_count"] >= 1
 
 
 @pytest.mark.parametrize("target,status,payload", [

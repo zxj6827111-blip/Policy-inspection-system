@@ -104,6 +104,8 @@ NON_CUSTOMER_RULES = frozenset(
         "ORG-003",
         "ORG-004",
         "ORG-005",
+        # 图片/PDF 呈现只是形式标记，不进入客户正式问题，人工确认也不改变。
+        "CONTENT-002",
     }
 )
 

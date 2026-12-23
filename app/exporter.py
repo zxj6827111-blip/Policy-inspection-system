@@ -31,7 +31,7 @@ from app.task_snapshot import (
 HEAD_FILL = PatternFill("solid", fgColor="1F4E78")
 ALERT_FILL = PatternFill("solid", fgColor="FCE4D6")
 LARGE_SHEET_ROW_THRESHOLD = 5_000
-EXPORT_CACHE_VERSION = 9
+EXPORT_CACHE_VERSION = 10
 
 _WORKDAY_CALENDAR = WorkdayCalendar(provider=is_workday)
 _FALLBACK_WORKDAY_CALENDAR = WorkdayCalendar()
@@ -505,7 +505,7 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
         examined_by_district.setdefault(source, int(job["examined_count"]))
     # 尚未开始或中途暂停时也应明确标明“列表未完成”，不能按无问题结案。
     local_coverage = {
-        r.label: {"checked": 0, "review": 0, "out_of_scope": 0} for r in SCAN_TARGETS.values()
+        r.label: {"checked": 0, "review": 0, "out_of_scope": 0, "displayed": 0} for r in SCAN_TARGETS.values()
         if r.key.startswith(("huaian_", "suqian_")) and r.label in sources
     }
     pending_findings = Counter(
@@ -524,9 +524,14 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
             continue
         if entry["page_number"] == 0 and entry["item_index"] < 0:
             continue
-        counts = local_coverage.setdefault(entry["source_label"], {"checked": 0, "review": 0, "out_of_scope": 0})
+        counts = local_coverage.setdefault(
+            entry["source_label"], {"checked": 0, "review": 0, "out_of_scope": 0, "displayed": 0}
+        )
         if entry["detail_status"] in ("checked_complete", "checked_incomplete", "content_missing"):
             counts["checked"] += 1
+        elif entry["detail_status"] == "content_displayed":
+            counts["checked"] += 1
+            counts["displayed"] += 1
         elif entry["detail_status"] in ("exception", "detail_review"):
             counts["review"] += 1
         elif entry["detail_status"] == "out_of_scope":
@@ -551,6 +556,7 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
             source_skipped = max(source_examined - source_processed, 0)
             details = summary.get(source, {})
             label = (f"列表{coverage_label}；详情待核 {counts['review']} 条；"
+                     f"正文以图片/PDF展示（仅标记，不作为问题） {counts['displayed']} 条；"
                      f"范围外（上级来源，不纳入本级核验） {counts['out_of_scope']} 条；"
                      + details.get("summary","选样台账不可还原，未推定全项通过"))
             if pending_by_source[source]:
@@ -697,6 +703,7 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
         "exception": "采集异常，待核验",
         "detail_review": "仅保留页面和链接，待人工核验",
         "content_missing": "已检查，正文缺失问题",
+        "content_displayed": "已检查，正文以图片/PDF展示（仅标记，不作为问题）",
         "out_of_scope": "范围外（上级来源，不纳入本级核验）",
     }
     date_review_docs = {f["document_id"] for f in findings if f["rule_code"] == "JS-DATE-003"}

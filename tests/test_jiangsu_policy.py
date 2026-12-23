@@ -100,10 +100,21 @@ def test_suqian_empty_body_is_content_missing_problem():
         sample(SQ, body_text="", authored_date=None, published_date=None),
         [], WorkdayCalendar(), body_has_image=True,
     )
-    image_content = [f for f in image_findings if f.rule_code == "CONTENT-001"]
+    assert not [f for f in image_findings if f.rule_code == "CONTENT-001"]
+    image_content = [f for f in image_findings if f.rule_code == "CONTENT-002"]
     assert image_content and "图片" in image_content[0].detail
+    assert image_content[0].machine_status == "hint" and not image_content[0].allow_customer_output
+    assert image_content[0].evidence == image_content[0].evidence.strip()
+    assert image_findings.outcomes["CONTENT-001"] == "not_applicable"
+    pdf_findings = evaluate_record(
+        sample(SQ, body_text="", authored_date=None, published_date=None),
+        [], WorkdayCalendar(), body_has_pdf=True,
+    )
+    pdf_content = [f for f in pdf_findings if f.rule_code == "CONTENT-002"]
+    assert pdf_content and "PDF" in pdf_content[0].detail
+    assert pdf_content[0].page_value == "PDF展示"
     assert not [f for f in inspect(sample(SQ, title="《某文件》政策解读", body_text=""))
-                if f.rule_code == "CONTENT-001"]
+                if f.rule_code in {"CONTENT-001", "CONTENT-002"}]
 
 
 def test_calendar_out_of_range_never_completes_a_delay_by_weekday_guess():

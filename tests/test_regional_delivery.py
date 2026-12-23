@@ -127,6 +127,32 @@ def test_content_missing_evidence_is_a_clickable_url(delivery):
     assert exporter._link_target(URL + "；正文未以文字呈现") == URL
 
 
+def test_image_display_is_marked_in_all_export_but_not_formal_export(delivery):
+    db, client = delivery
+    rec = PolicyRecord(
+        SQ.district, "图片正文测试", URL, issuing_agency="虚构测试单位", source_site=SQ.label,
+        source_id="case-only", header_detected=True, body_text="", missing_metadata_fields=["文号"],
+    )
+    job = db.create_job([SQ.label], "full", {})
+    repo = Repository(db)
+    did = repo.save_record(job, rec, evaluate_record(rec, [], WorkdayCalendar(), body_has_image=True))
+    item = PolicyListItem(SQ.district, 1, 0, rec.title, rec.url, source_site=SQ.label, source_key=SQ.key)
+    repo.record_scan_item(job, item, detail_status="content_displayed", document_id=did, header_detected=True)
+    repo.record_job_document(job, did, SQ.label, 1, 0, "processed")
+    db.update_job(job, status="completed", coverage_status="complete", completion_kind="full",
+                  finished_at=utc_now(), processed_count=1, examined_count=1, estimated_total=1)
+    formal = download(client, job, True)
+    assert formal["客户正式问题"].max_row == 1
+    assert "CONTENT-002" not in str([list(s.values) for s in formal])
+    all_rows = download(client, job)
+    review = all_rows["复核明细"]
+    marker = next(r for r in review.iter_rows(min_row=2) if r[5].value == "CONTENT-002")
+    assert marker[12].value == "否"
+    assert marker[9].value == URL and marker[9].hyperlink is not None
+    assert all_rows["客户正式问题"].max_row == 1
+    assert "仅标记，不作为问题" in all_rows["问题汇总"]["E2"].value
+
+
 def test_no_issue_not_confused_with_complete_and_old_task_does_not_read_current_header(delivery):
     db, client = delivery
     first, did = seed(db, title="历史校验\x01数据", day=7)

@@ -1122,8 +1122,12 @@ class JobManager:
             as_of=inspection_date(self.db.get_job(job_id)["created_at"]) if job_id and
             target.collector_type in {"huaian", "suqian"} else None,
             body_has_image=inspection.body_has_image,
+            body_has_pdf=inspection.body_has_pdf,
         )
         if pending:
+            if any(f.rule_code == "CONTENT-002" for f in findings):
+                inspection.review_reason = ""
+                return findings, "content_displayed", "详情页正文以图片/PDF形式展示，已标记 CONTENT-002（不作为问题）"
             if any(f.rule_code == "CONTENT-001" for f in findings):
                 inspection.review_reason = ""
                 return findings, "content_missing", "详情页无正文文字，已记录 CONTENT-001"
@@ -1426,7 +1430,10 @@ class JobManager:
                 and int(current_item["page_number"]) == item.page_number
                 and int(current_item["item_index"]) == item.item_index
             )
-            performed_statuses = {"checked_complete", "checked_incomplete", "no_header_pass"}
+            performed_statuses = {
+                "checked_complete", "checked_incomplete", "no_header_pass",
+                "content_missing", "content_displayed",
+            }
             already_performed_here = same_position and current_item["detail_status"] in performed_statuses
             if already_performed_here:
                 detail_status = current_item["detail_status"]
@@ -1831,7 +1838,7 @@ class JobManager:
             rows = conn.execute(
                 """SELECT source_label, COUNT(*) AS total,
                      SUM(detail_status IN ('checked_complete','checked_incomplete','no_header_pass',
-                                           'content_missing')) AS processed
+                                           'content_missing','content_displayed')) AS processed
                    FROM scan_item_results WHERE job_id=? AND NOT (page_number=0 AND item_index<0)
                    GROUP BY source_label""", (job_id,),
             ).fetchall()
