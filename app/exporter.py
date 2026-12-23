@@ -770,9 +770,14 @@ def _export_job_locked(db: Database, job_id: int, *, formal_only: bool = False) 
         for problem in doc_findings:
             if problem["category"] != "元数据问题" and not problem["rule_code"].startswith("META-"):
                 continue
+            metadata_detail = (
+                "、".join(missing_fields) or problem["detail"]
+                if problem["rule_code"] == "META-001"
+                else problem["detail"]
+            )
             metadata_rows.append((
                 item_result["source_label"], item_result["channel_id"], problem["title"], problem["source_id"],
-                "、".join(missing_fields) or problem["detail"],
+                metadata_detail,
                 status_names.get(item_result["detail_status"], item_result["detail_status"]),
                 item_result["reason"], problem["url"],
             ))

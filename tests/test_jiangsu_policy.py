@@ -120,6 +120,34 @@ def test_suqian_empty_body_is_content_missing_problem():
                 if f.rule_code in {"CONTENT-001", "CONTENT-002"}]
 
 
+def test_suqian_template_artifact_in_metadata_is_a_formal_problem():
+    r = sample(SQ, issuing_agency="${currentUser.inDepartmentName!}")
+    findings = inspect(r)
+    meta = [f for f in findings if f.rule_code == "META-002"]
+    assert len(meta) == 1
+    finding = meta[0]
+    assert finding.category == "元数据问题"
+    assert finding.machine_status == "confirmed_by_rule" and finding.allow_customer_output
+    assert "发布机构" in finding.detail and "${currentUser.inDepartmentName!}" in finding.detail
+    assert finding.page_value == "发布机构：${currentUser.inDepartmentName!}"
+    assert finding.evidence == r.url
+    assert findings.outcomes["META-002"] == "hit"
+    assert findings.outcomes["META-001"] == "pass"
+    assert not [f for f in inspect(sample(SQ)) if f.rule_code == "META-002"]
+    assert inspect(sample(SQ)).outcomes["META-002"] == "pass"
+
+
+@pytest.mark.parametrize("value", [
+    "${currentUser.inDepartmentName!}", "{{ user.department }}", "<%= user %>",
+    "<#assign dept=1>", "{% if dept %}", "#{session.department}",
+])
+def test_template_expression_variants_are_recognized_but_body_examples_are_not(value):
+    r = sample(SQ, title="模板字段测试", issuing_agency=value)
+    assert [f.rule_code for f in inspect(r) if f.rule_code == "META-002"] == ["META-002"]
+    body_example = sample(SQ, body_text="正文中的语法示例：${notRendered} 与 {{ value }}。")
+    assert not [f for f in inspect(body_example) if f.rule_code == "META-002"]
+
+
 def test_calendar_out_of_range_never_completes_a_delay_by_weekday_guess():
     def missing(_day):
         raise NotImplementedError("unsupported year")

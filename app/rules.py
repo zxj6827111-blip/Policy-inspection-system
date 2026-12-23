@@ -28,8 +28,80 @@ DOC_NUMBER_RE = re.compile(
 )
 DATE_RE = re.compile(r"((?:19|20)\d{2})\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{1,2})\s*日?")
 
+# 页面表头/标题中可能直接显示未渲染的服务端模板表达式（如 FreeMarker 的
+# ${currentUser.inDepartmentName!}）。只检查结构化的页面字段，不扫描正文，
+# 避免把政策文本里引用的模板语法示例误判成页面故障。
+_TEMPLATE_FIELD_LABELS = (
+    ("title", "标题"),
+    ("issuing_agency", "发布机构"),
+    ("page_document_number", "文号"),
+    ("source_id", "索引号"),
+    ("topic_category", "主题分类"),
+    ("disclosure_attribute", "公开属性"),
+    ("effectiveness", "有效性"),
+)
+_TEMPLATE_EXPRESSION = re.compile(
+    r"""(?:
+        \$!?\{(?=[^{}\r\n]*[A-Za-z_\u4e00-\u9fff])[^{}\r\n]{1,160}\}
+        | \{\{\s*[A-Za-z_\u4e00-\u9fff][^{}\r\n]{0,120}\}\}
+        | <%[=\#]?[^%\r\n]{1,120}%>
+        | <\#[A-Za-z][^>\r\n]{0,120}>
+        | \{%[^%\r\n]{1,120}%\}
+        | \#\{(?=[^{}\r\n]*[A-Za-z_\u4e00-\u9fff])[^{}\r\n]{1,120}\}
+    )""",
+    re.VERBOSE,
+)
+_INVISIBLE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]+")
+
+
+def find_template_artifacts(fields: dict[str, object]) -> list[dict[str, str]]:
+    """Return page metadata/title fields whose visible value contains raw template code."""
+    found: list[dict[str, str]] = []
+    for name, label in _TEMPLATE_FIELD_LABELS:
+        raw = fields.get(name)
+        if not isinstance(raw, str):
+            continue
+        value = _INVISIBLE.sub("", raw).strip()
+        if not value:
+            continue
+        match = _TEMPLATE_EXPRESSION.search(value)
+        if match:
+            found.append({"field": name, "label": label, "value": value, "match": match.group(0)})
+    return found
+
+
+def record_template_artifacts(record: PolicyRecord) -> list[dict[str, str]]:
+    return find_template_artifacts(
+        {name: getattr(record, name, "") for name, _label in _TEMPLATE_FIELD_LABELS}
+    )
+
+
+def template_artifact_payload(url: str, artifacts: list[dict[str, str]]) -> dict:
+    """Shared finding wording/evidence for live scans and historical backfill."""
+    labels = "、".join(
+        f"{item['label']}「{item['value'][:120]}」" for item in artifacts
+    )
+    page_value = "；".join(
+        f"{item['label']}：{item['value']}" for item in artifacts
+    )
+    evidence_fields = [
+        {
+            "field_name": item["label"], "raw_value": item["value"], "source_type": "page",
+            "source_url": url, "excerpt": f"匹配模板代码：{item['match']}",
+        }
+        for item in artifacts
+    ]
+    evidence_fields.append({"field_name": "URL", "raw_value": url, "source_type": "page"})
+    return {
+        "detail": f"页面字段显示未渲染模板代码（疑似乱码）：{labels}",
+        "page_value": page_value,
+        "evidence": url,
+        "evidence_fields": evidence_fields,
+    }
+
 RULE_VERSIONS = {
     "META-001": "1.0.0",
+    "META-002": "1.0.0",
     "CONTENT-001": "1.0.0",
     "CONTENT-002": "1.0.0",
     "DOC-001": "1.0.0",
@@ -641,6 +713,29 @@ def evaluate_record(
             )
         )
 
+    template_artifacts = record_template_artifacts(record)
+    if template_artifacts:
+        payload = template_artifact_payload(record.url, template_artifacts)
+        findings.append(
+            _finding(
+                "META-002",
+                "元数据问题",
+                "high",
+                MACHINE_CONFIRMED_BY_RULE,
+                payload["detail"],
+                page_value=payload["page_value"],
+                evidence=payload["evidence"],
+                confidence=0.99,
+                allow_customer_output=True,
+                evidence_fields=payload["evidence_fields"],
+            )
+        )
+        outcomes["META-002"] = "hit"
+    elif record.header_detected:
+        outcomes["META-002"] = "pass"
+    else:
+        outcomes["META-002"] = "not_applicable"
+
     page_number = js.own_number(record.page_document_number) if local else normalize_document_number(record.page_document_number)
     # 正文中的一般文号多为“依据/收悉”的被引用文件。只有正文开头独立声明的
     # 文号才可与页面文号做严格一致性判断；无正文时保留显式传入值的兼容路径。
@@ -793,8 +888,8 @@ def evaluate_record(
     for finding in findings:
         outcomes[finding.rule_code] = "hit"
     if local:
-        labels = {"META-001": "表头", "DOC-001": "正文声明与网页文号", "DOC-002": "文号年份与成文年",
-                  "DATE-001": "公开间隔", "DATE-002": "公开与成文顺序"}
+        labels = {"META-001": "表头", "META-002": "模板代码", "DOC-001": "正文声明与网页文号",
+                  "DOC-002": "文号年份与成文年", "DATE-001": "公开间隔", "DATE-002": "公开与成文顺序"}
         status = {"pass": "一致或范围内", "hit": "命中"}
         checks = [f"{label}：{status.get(outcomes[code], '未判定')}" for code, label in labels.items()]
         if body_pending:

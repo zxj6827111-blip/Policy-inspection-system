@@ -410,6 +410,8 @@ class Database:
             migrate(conn)
             from app.migrations.regional_selection_identity import migrate as migrate_regional_selections
             migrate_regional_selections(conn)
+            from app.migrations.template_artifact import migrate as migrate_template_artifact
+            migrate_template_artifact(conn)
 
     @staticmethod
     def _migrate_rectify_ledger(conn: sqlite3.Connection) -> None:

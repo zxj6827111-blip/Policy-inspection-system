@@ -157,6 +157,40 @@ def test_image_display_is_a_formal_display_problem_with_clickable_evidence(deliv
     assert "正文以图片/PDF展示（显示问题） 1 条" in all_rows["问题汇总"]["E2"].value
 
 
+def test_template_artifact_metadata_problem_is_formal_and_exported(delivery):
+    db, client = delivery
+    rec = PolicyRecord(
+        SQ.district, "模板字段测试", URL, issuing_agency="${currentUser.inDepartmentName!}",
+        source_site=SQ.label, source_id="case-only", header_detected=True, body_text="虚构测试正文。",
+        authored_date=date(2026, 1, 8), published_date=date(2026, 1, 8),
+        missing_metadata_fields=["文号"],
+    )
+    job = db.create_job([SQ.label], "full", {})
+    repo = Repository(db)
+    did = repo.save_record(job, rec, evaluate_record(rec, [], WorkdayCalendar()))
+    item = PolicyListItem(SQ.district, 1, 0, rec.title, rec.url, source_site=SQ.label, source_key=SQ.key)
+    repo.record_scan_item(job, item, detail_status="checked_incomplete", document_id=did,
+                          header_detected=True, missing_fields=["文号"])
+    repo.record_job_document(job, did, SQ.label, 1, 0, "processed")
+    db.update_job(job, status="completed", coverage_status="complete", completion_kind="full",
+                  finished_at=utc_now(), processed_count=1, examined_count=1, estimated_total=1)
+    formal = download(client, job, True)
+    row = next(r for r in formal["客户正式问题"].iter_rows(min_row=2) if r[5].value == "META-002")
+    assert row[6].value == "元数据问题"
+    assert "${currentUser.inDepartmentName!}" in row[8].value
+    assert row[10].value == URL and row[10].hyperlink is not None
+    all_rows = download(client, job)
+    assert any(
+        "${currentUser.inDepartmentName!}" in str(cell.value)
+        for sheet in all_rows.worksheets
+        for row in sheet.iter_rows()
+        for cell in row
+    )
+    meta_issues = [r for r in all_rows["元数据问题"].iter_rows(min_row=2)
+                   if "${currentUser.inDepartmentName!}" in str(r[4].value)]
+    assert meta_issues and meta_issues[0][7].hyperlink is not None
+
+
 def test_no_issue_not_confused_with_complete_and_old_task_does_not_read_current_header(delivery):
     db, client = delivery
     first, did = seed(db, title="历史校验\x01数据", day=7)
