@@ -115,6 +115,16 @@ LINK_CHECK_USER_AGENT = (
 )
 
 
+def desktop_chrome_user_agent(browser: Browser) -> str:
+    """Playwright 无头默认 UA 带 HeadlessChrome，上海市政策文件库会直接返回 403。"""
+    version = str(getattr(browser, "version", "") or "")
+    major = version.split(".")[0] if version else "131"
+    return (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+    )
+
+
 async def _settle_route(route, action: str, *args) -> None:
     # 路由经常已被浏览器侧结算（下载接管、弹窗、页面关闭），重复处理会抛
     # "Route is already handled!"，被 playwright 打成整段 traceback 刷满日志。
@@ -262,7 +272,10 @@ class BrowserCollector:
 
     async def __aenter__(self) -> "BrowserCollector":
         # 导航拦截必须覆盖页面发出的请求；禁用 Service Worker，避免其绕过 route 安全校验。
-        self.context = await self.browser.new_context(locale="zh-CN", service_workers="block")
+        self.context = await self.browser.new_context(
+            locale="zh-CN", service_workers="block",
+            user_agent=desktop_chrome_user_agent(self.browser),
+        )
         self.page = await self.context.new_page()
         return self
 

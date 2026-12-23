@@ -1361,3 +1361,32 @@ async def test_detail_prefers_agency_signature_over_attachment_effective_date():
 附件规定自2026年7月1日起施行"""
     record = await BrowserCollector(None, None)._parse_detail(FakeDetailPage(text), "崇明区", "后备标题")
     assert record.authored_date == date(2026, 5, 29)
+
+
+@pytest.mark.asyncio
+async def test_browser_context_uses_desktop_chrome_user_agent():
+    """上海政策文件库对 Playwright 默认 UA 里的 HeadlessChrome 直接返回 403。"""
+    class FakeContext:
+        async def new_page(self):
+            return object()
+
+        async def close(self):
+            pass
+
+    class FakeBrowser:
+        version = "139.0.7258.5"
+
+        def __init__(self):
+            self.kwargs = None
+
+        async def new_context(self, **kwargs):
+            self.kwargs = kwargs
+            return FakeContext()
+
+    browser = FakeBrowser()
+    async with BrowserCollector(browser, None):
+        pass
+
+    ua = browser.kwargs["user_agent"]
+    assert "HeadlessChrome" not in ua
+    assert "Chrome/139.0.0.0" in ua
