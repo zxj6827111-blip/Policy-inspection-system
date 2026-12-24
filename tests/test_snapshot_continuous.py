@@ -453,6 +453,64 @@ def test_snapshot_complete_coverage_passes_when_result_count_matches(tmp_path):
     manager._validate_complete_coverage(job_id)
 
 
+def test_snapshot_complete_coverage_passes_for_duplicate_url_stable_identities(tmp_path):
+    """同一列表 URL 被不同稳定身份收录时，结果表按 URL 幂等只有一行，不能判缺行。"""
+    db = Database(tmp_path / "snapshot-coverage-duplicate-url.db")
+    db.initialize()
+    manager = JobManager(db)
+    repo = Repository(db)
+    job_id = db.create_job(putuo_labels(), "full", {"query_contract": PUTUO_QUERY_CONTRACT}, 0)
+    generation_id = repo.create_generation(
+        job_id,
+        target_key=SCAN_TARGETS["putuo_government"].key,
+        generation_kind="full",
+        query_contract=PUTUO_QUERY_CONTRACT,
+    )
+    db.update_job(job_id, status="running", generation_id=generation_id)
+    first = _item("putuo_government", "dup-a", "Duplicate URL", 1, 0)
+    second = _item("putuo_government", "dup-b", "Duplicate URL", 1, 1)
+    second.url = first.url
+    second.content_fingerprint = putuo_content_fingerprint(
+        title=second.title, listed_date=second.published_date.isoformat(),
+        url=second.url, doc_flag="1",
+    )
+    for item in (first, second):
+        item_id, _created = repo.upsert_generation_item(generation_id, job_id, item)
+        repo.complete_generation_item(
+            item_id, status="completed", detail_status="checked_complete",
+        )
+    repo.update_generation(generation_id, observed_total=2)
+    repo.record_scan_item(job_id, first, detail_status="checked_complete")
+    repo.record_scan_item(job_id, second, detail_status="checked_complete")
+
+    assert repo.generation_item_counts(generation_id)["total"] == 2
+    assert repo.scan_item_count(job_id) == 1
+    manager._validate_complete_coverage(job_id)
+
+
+def test_snapshot_complete_coverage_still_detects_missing_url_pair(tmp_path):
+    """去重比较不能放过真正缺失的 URL：generation 有两个 URL，结果表只覆盖一个。"""
+    manager, job_id = _seed_snapshot_validation_case(tmp_path, result_count=1)
+    repo = Repository(manager.db)
+    with manager.db.connect() as conn:
+        generation_id = int(conn.execute(
+            "SELECT id FROM scan_generations WHERE job_id=?", (job_id,),
+        ).fetchone()[0])
+        # 第二个条目换成不同 URL，确保缺的是真实 URL 而不是重复 URL 折叠
+        conn.execute(
+            """UPDATE generation_items SET url=url||'?different=1'
+               WHERE generation_id=? AND stable_id LIKE '%coverage-b%'""",
+            (generation_id,),
+        )
+
+    with pytest.raises(SafetyPause) as exc_info:
+        manager._validate_complete_coverage(job_id)
+
+    message = str(exc_info.value)
+    assert "missing_count=1" in message
+    assert "extra_count=0" in message
+
+
 def test_snapshot_complete_coverage_ignores_offlist_recheck_rows(tmp_path):
     """列表外复验写在 generation 账本之外，不能把它算成多出来的列表结果行。"""
     manager, job_id = _seed_snapshot_validation_case(tmp_path, result_count=2)

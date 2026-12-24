@@ -978,11 +978,39 @@ class JobManager:
                 if unique_total <= 0:
                     mismatches.append("generation 中没有稳定身份条目")
                 item_count = self.repo.scan_item_count(job_id)
-                if terminal_total != item_count:
+                # record_scan_item 对快照条目按 (job_id, target_key, url) 幂等更新：
+                # 列表里同一 URL 被不同稳定身份重复收录时，结果表只有一行而
+                # generation 有两条终态记录。覆盖校验应按去重后的 URL 对比较，
+                # 否则合法重复条目会永久卡在完成校验。
+                with self.db.connect() as conn:
+                    expected_pairs = {
+                        (row["target_key"], row["url"] or "")
+                        for row in conn.execute(
+                            """SELECT DISTINCT gi.target_key, gi.url
+                               FROM generation_items gi
+                               JOIN scan_generations g ON g.id=gi.generation_id
+                               WHERE g.job_id=?
+                                 AND gi.status IN ('completed','reused','review')""",
+                            (job_id,),
+                        ).fetchall()
+                    }
+                    actual_pairs = {
+                        (row["target_key"], row["url"] or "")
+                        for row in conn.execute(
+                            """SELECT DISTINCT target_key, url
+                               FROM scan_item_results
+                               WHERE job_id=? AND NOT (page_number=0 AND item_index<0)""",
+                            (job_id,),
+                        ).fetchall()
+                    }
+                missing_pairs = expected_pairs - actual_pairs
+                extra_pairs = actual_pairs - expected_pairs
+                if missing_pairs or extra_pairs:
                     mismatches.append(
                         "snapshot 结果行数量不一致："
-                        f"terminal={terminal_total}, scan_item_results={item_count}, "
-                        f"missing_count={terminal_total - item_count}"
+                        f"terminal={terminal_total}, terminal_urls={len(expected_pairs)}, "
+                        f"scan_item_results={item_count}, result_urls={len(actual_pairs)}, "
+                        f"missing_count={len(missing_pairs)}, extra_count={len(extra_pairs)}"
                     )
                 if mismatches:
                     raise SafetyPause("扫描覆盖校验失败，任务未标记完成：" + "；".join(mismatches))
